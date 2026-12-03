@@ -17,6 +17,7 @@ set(BOOST_COMPONENTS
 if(WIN32)
     list(APPEND BOOST_COMPONENTS
             algorithm
+            headers
             preprocessor
             scope
             uuid
@@ -83,7 +84,12 @@ if(NOT Boost_FOUND)
 
     FetchContent_GetProperties(Boost)
     if(NOT boost_POPULATED)
+        cmake_policy(PUSH)
+        if(POLICY CMP0169)
+            cmake_policy(SET CMP0169 OLD)
+        endif()
         FetchContent_Populate(Boost)
+        cmake_policy(POP)
     endif()
 
     set(BOOST_LOCALE_CMAKE_FILE "${boost_SOURCE_DIR}/libs/locale/CMakeLists.txt")

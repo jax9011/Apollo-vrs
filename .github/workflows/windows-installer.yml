@@ -49,6 +49,13 @@ jobs:
         with:
           node-version: 24
 
+      - name: Get Node.js path
+        id: node-path
+        shell: pwsh
+        run: |
+          $nodeDirectory = Split-Path (Get-Command node.exe).Source -Parent
+          "node-directory=$nodeDirectory" >> $env:GITHUB_OUTPUT
+
       - name: Initialize Windows submodules
         run: |
           git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 submodule update --init --recursive --depth 1 --jobs 4 -- \
@@ -70,11 +77,15 @@ jobs:
         env:
           BRANCH: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
+          NODE_DIRECTORY: ${{ steps.node-path.outputs.node-directory }}
         run: |
+          export PATH="$(cygpath -u "$NODE_DIRECTORY"):$PATH"
+          npm_cmd="$(cygpath -w "$(command -v npm.cmd)")"
           cmake -B build -G Ninja -S . \
             -DBUILD_WERROR=ON \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSUNSHINE_ASSETS_DIR=assets \
+            -DNPM:FILEPATH="$npm_cmd" \
             -DSUNSHINE_PUBLISHER_NAME='${{ github.repository_owner }}' \
             -DSUNSHINE_PUBLISHER_WEBSITE='https://app.lizardbyte.dev' \
             -DSUNSHINE_PUBLISHER_ISSUE_URL='https://app.lizardbyte.dev/support'
