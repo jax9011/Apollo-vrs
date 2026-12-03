@@ -109,7 +109,25 @@ if(NOT Boost_FOUND)
         endif()
     endif()
 
-    FetchContent_MakeAvailable(Boost)
+    add_subdirectory("${boost_SOURCE_DIR}" "${boost_BINARY_DIR}")
+    if(DEFINED CMAKE_FIND_PACKAGE_REDIRECTS_DIR)
+        set(BOOST_PACKAGE_REDIRECT [=[
+set(Boost_FOUND TRUE)
+set(Boost_VERSION "@BOOST_VERSION@")
+foreach(_boost_component IN LISTS Boost_FIND_COMPONENTS)
+    set(Boost_${_boost_component}_FOUND TRUE)
+endforeach()
+]=])
+        string(CONFIGURE "${BOOST_PACKAGE_REDIRECT}" BOOST_PACKAGE_REDIRECT @ONLY)
+        file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/boost-config.cmake"
+                "${BOOST_PACKAGE_REDIRECT}")
+        include(CMakePackageConfigHelpers)
+        write_basic_package_version_file(
+                "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/boost-config-version.cmake"
+                VERSION "${BOOST_VERSION}"
+                COMPATIBILITY AnyNewerVersion
+        )
+    endif()
     if(WIN32 AND NOT TARGET Boost::headers)
         add_library(Boost::headers INTERFACE IMPORTED GLOBAL)
         set_property(TARGET Boost::headers PROPERTY INTERFACE_INCLUDE_DIRECTORIES
