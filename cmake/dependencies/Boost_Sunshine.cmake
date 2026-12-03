@@ -110,6 +110,11 @@ if(NOT Boost_FOUND)
     endif()
 
     FetchContent_MakeAvailable(Boost)
+    if(WIN32 AND NOT TARGET Boost::headers)
+        add_library(Boost::headers INTERFACE IMPORTED GLOBAL)
+        set_property(TARGET Boost::headers PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+                "${boost_SOURCE_DIR}/libs/headers/include")
+    endif()
     set(FETCH_CONTENT_BOOST_USED TRUE)
 
     set(Boost_FOUND TRUE)  # cmake-lint: disable=C0103
