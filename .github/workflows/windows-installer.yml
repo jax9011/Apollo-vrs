@@ -1,0 +1,92 @@
+name: Windows installer
+
+on:
+  push:
+    branches:
+      - feature-3d-world
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows UCRT64 installer
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nlohmann_json
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Initialize Windows submodules
+        run: |
+          git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 submodule update --init --recursive --depth 1 --jobs 4 -- \
+            third-party/Simple-Web-Server \
+            third-party/TPCircularBuffer \
+            third-party/ViGEmClient \
+            third-party/build-deps \
+            third-party/doxyconfig \
+            third-party/googletest \
+            third-party/inputtino \
+            third-party/libdisplaydevice \
+            third-party/moonlight-common-c \
+            third-party/nanors \
+            third-party/nv-codec-headers \
+            third-party/nvapi-open-source-sdk \
+            third-party/tray
+
+      - name: Configure and build
+        env:
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          cmake -B build -G Ninja -S . \
+            -DBUILD_WERROR=ON \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME='${{ github.repository_owner }}' \
+            -DSUNSHINE_PUBLISHER_WEBSITE='https://app.lizardbyte.dev' \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL='https://app.lizardbyte.dev/support'
+          cmake --build build --parallel
+
+      - name: Package installer
+        working-directory: build
+        run: cpack -G NSIS
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Apollo-Windows-installer
+          path: build/cpack_artifacts/*.exe
+          if-no-files-found: error

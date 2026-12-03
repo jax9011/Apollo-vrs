@@ -3,7 +3,7 @@
 #
 include_guard(GLOBAL)
 
-set(BOOST_VERSION "1.89.0")
+set(BOOST_VERSION "1.92.0")
 set(BOOST_COMPONENTS
         filesystem
         locale
@@ -55,7 +55,7 @@ if(NOT Boost_FOUND)
     # Limit boost to the required libraries only
     set(BOOST_INCLUDE_LIBRARIES ${BOOST_COMPONENTS})
     set(BOOST_URL "https://github.com/boostorg/boost/releases/download/boost-${BOOST_VERSION}/boost-${BOOST_VERSION}-cmake.tar.xz")  # cmake-lint: disable=C0301
-    set(BOOST_HASH "SHA256=67acec02d0d118b5de9eb441f5fb707b3a1cdd884be00ca24b9a73c995511f74")
+    set(BOOST_HASH "SHA256=9bed76128d4e46755dbe818487788c6fceb6f72b378f4daa49b7e1e600d9088d")
 
     if(CMAKE_VERSION VERSION_LESS "3.24.0")
         FetchContent_Declare(
@@ -81,16 +81,38 @@ if(NOT Boost_FOUND)
         )
     endif()
 
+    FetchContent_GetProperties(Boost)
+    if(NOT boost_POPULATED)
+        FetchContent_Populate(Boost)
+    endif()
+
+    set(BOOST_LOCALE_CMAKE_FILE "${boost_SOURCE_DIR}/libs/locale/CMakeLists.txt")
+    file(READ "${BOOST_LOCALE_CMAKE_FILE}" BOOST_LOCALE_CMAKE_CONTENT)
+    set(BOOST_LOCALE_SOURCE_GROUP [=[source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include/boost/locale" PREFIX "headers" FILES ${sources_inc})]=])
+    set(BOOST_LOCALE_FIXED_SOURCE_GROUP [=[source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include" PREFIX "headers" FILES ${sources_inc})]=])
+    string(FIND "${BOOST_LOCALE_CMAKE_CONTENT}" "${BOOST_LOCALE_SOURCE_GROUP}" BOOST_LOCALE_SOURCE_GROUP_INDEX)
+    if(NOT BOOST_LOCALE_SOURCE_GROUP_INDEX EQUAL -1)
+        string(REPLACE "${BOOST_LOCALE_SOURCE_GROUP}" "${BOOST_LOCALE_FIXED_SOURCE_GROUP}"
+                BOOST_LOCALE_CMAKE_CONTENT "${BOOST_LOCALE_CMAKE_CONTENT}")
+        file(WRITE "${BOOST_LOCALE_CMAKE_FILE}" "${BOOST_LOCALE_CMAKE_CONTENT}")
+    else()
+        string(FIND "${BOOST_LOCALE_CMAKE_CONTENT}" "${BOOST_LOCALE_FIXED_SOURCE_GROUP}"
+                BOOST_LOCALE_FIXED_SOURCE_GROUP_INDEX)
+        if(BOOST_LOCALE_FIXED_SOURCE_GROUP_INDEX EQUAL -1)
+            message(FATAL_ERROR "Could not apply the Boost.Locale CMake 4.5 source_group workaround.")
+        endif()
+    endif()
+
     FetchContent_MakeAvailable(Boost)
     set(FETCH_CONTENT_BOOST_USED TRUE)
 
     set(Boost_FOUND TRUE)  # cmake-lint: disable=C0103
     set(Boost_INCLUDE_DIRS  # cmake-lint: disable=C0103
-            "$<BUILD_INTERFACE:${Boost_SOURCE_DIR}/libs/headers/include>")
+            "$<BUILD_INTERFACE:${boost_SOURCE_DIR}/libs/headers/include>")
 
     if(WIN32)
         # Windows build is failing to create .h file in this directory
-        file(MAKE_DIRECTORY ${Boost_BINARY_DIR}/libs/log/src/windows)
+        file(MAKE_DIRECTORY ${boost_BINARY_DIR}/libs/log/src/windows)
     endif()
 
     set(Boost_LIBRARIES "")  # cmake-lint: disable=C0103
