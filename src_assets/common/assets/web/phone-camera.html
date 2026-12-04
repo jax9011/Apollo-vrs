@@ -26,6 +26,7 @@
     const error = document.querySelector('#error')
     let stream = null
     let timer = null
+    let statusTimer = null
 
     function showError(message) {
       error.textContent = message
@@ -93,6 +94,24 @@
     }
 
     stop.addEventListener('click', stopCamera)
+    async function refreshStatus() {
+      try {
+        const response = await fetch('./api/world/camera/status', {credentials: 'include'})
+        const result = await response.json()
+        if (response.ok && result.status) {
+          start.disabled = !result.enabled || Boolean(stream)
+          notice.textContent = result.enabled
+            ? (result.active ? 'Camera feed active on the host' : 'Phone camera enabled; ready to start')
+            : 'Phone camera is disabled in 3D World settings'
+          notice.className = result.enabled ? 'alert alert-success' : 'alert alert-warning'
+        }
+      } catch (_) {}
+    }
+    refreshStatus()
+    statusTimer = window.setInterval(refreshStatus, 5000)
+    window.addEventListener('beforeunload', () => {
+      if (statusTimer) window.clearInterval(statusTimer)
+    })
     window.addEventListener('beforeunload', stopCamera)
   </script>
 </body>
