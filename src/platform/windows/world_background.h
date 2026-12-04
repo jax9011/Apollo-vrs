@@ -1,0 +1,26 @@
+/**
+ * @file src/platform/windows/world_background.h
+ * @brief Declarations for the Windows 3D world desktop background.
+ */
+#pragma once
+
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <cstdint>
+
+namespace world_background {
+  std::filesystem::path worlds_directory();
+  void recover();
+  void start(int stream_fps);
+  void stop();
+
+  bool camera_mode_enabled();
+  bool toggle_camera_mode();
+  void camera_key_event(std::uint16_t key_code, bool pressed);
+  void camera_mouse_motion(int delta_x, int delta_y);
+  void camera_mouse_button(unsigned int button, bool pressed);
+  void camera_scroll(int delta);
+  bool reset_camera();
+  std::optional<std::array<float, 3>> camera_position();
+}  // namespace world_background

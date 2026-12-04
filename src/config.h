@@ -217,6 +217,17 @@ namespace config {
     bool forward_rumble;
   };
 
+#ifdef _WIN32
+  struct world_background_t {
+    bool enabled;
+    std::string selected_world;
+    bool hide_taskbar;
+    std::string camera_start_position;
+    double camera_speed;
+    double fov;
+  };
+#endif
+
   namespace flag {
     enum flag_e : std::size_t {
       PIN_STDIN = 0,  ///< Read PIN from stdin instead of http
@@ -296,6 +307,9 @@ namespace config {
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern sunshine_t sunshine;
+#ifdef _WIN32
+  extern world_background_t world_background;
+#endif
 
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);

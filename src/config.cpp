@@ -603,6 +603,17 @@ namespace config {
     {},  // server commands
   };
 
+#ifdef _WIN32
+  world_background_t world_background {
+    false,  // enabled
+    {},  // selected world
+    true,  // hide taskbar
+    "0,0,3"s,  // camera start position
+    3.0,  // camera speed
+    60.0,  // field of view
+  };
+#endif
+
   bool endline(char ch) {
     return ch == '\r' || ch == '\n';
   }
@@ -1209,6 +1220,18 @@ namespace config {
     string_f(vars, "fallback_mode", video.fallback_mode);
     bool_f(vars, "isolated_virtual_display_option", video.isolated_virtual_display_option);
     bool_f(vars, "ignore_encoder_probe_failure", video.ignore_encoder_probe_failure);
+
+#ifdef _WIN32
+    bool_f(vars, "world_background_enabled", world_background.enabled);
+    string_f(vars, "world_background_selected", world_background.selected_world);
+    if (world_background.selected_world == "none") {
+      world_background.selected_world.clear();
+    }
+    bool_f(vars, "world_background_hide_taskbar", world_background.hide_taskbar);
+    string_f(vars, "world_background_camera_start", world_background.camera_start_position);
+    double_between_f(vars, "world_background_camera_speed", world_background.camera_speed, {0.1, 100.0});
+    double_between_f(vars, "world_background_fov", world_background.fov, {30.0, 120.0});
+#endif
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
