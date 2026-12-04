@@ -254,6 +254,20 @@ namespace confighttp {
     response->write(code, tree.dump(), headers);
   }
 
+  void server_error(resp_https_t response, const std::string &error_message) {
+    constexpr SimpleWeb::StatusCode code = SimpleWeb::StatusCode::server_error_internal_server_error;
+    nlohmann::json tree {
+      {"status_code", static_cast<int>(code)},
+      {"status", false},
+      {"error", error_message}
+    };
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(code, tree.dump(), headers);
+  }
+
 
   /**
    * @brief Validate the request content type and send bad request when mismatch.
@@ -1102,6 +1116,16 @@ namespace confighttp {
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
       file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+#ifdef _WIN32
+      const auto setting_value = [&input_tree](const std::string &key) {
+        const auto value = input_tree.find(key);
+        return value == input_tree.end() ? std::string {"<not provided>"} : value->dump();
+      };
+      BOOST_LOG(info) << "World configuration saved: enabled="
+                      << setting_value("world_background_enabled")
+                      << ", selected=" << setting_value("world_background_selected")
+                      << " (restart Apollo to apply)";
+#endif
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {
@@ -1127,15 +1151,8 @@ namespace confighttp {
         if (entry.is_regular_file() && boost::iequals(entry.path().extension().string(), ".glb")) {
           worlds.push_back(entry.path().filename().string());
         }
-        if (entry.is_directory()) {
-          for (const auto &child : fs::directory_iterator(entry.path())) {
-            if (child.is_regular_file() &&
-                (boost::iequals(child.path().extension().string(), ".glb") ||
-                 boost::iequals(child.path().extension().string(), ".gltf"))) {
-              worlds.push_back(entry.path().filename().string());
-              break;
-            }
-          }
+        if (entry.is_directory() && world_background::find_model_file(entry.path())) {
+          worlds.push_back(entry.path().filename().string());
         }
       }
 
@@ -1153,7 +1170,12 @@ namespace confighttp {
   }
 
   void uploadWorld(resp_https_t response, req_https_t request) {
-    if (!validateContentType(response, request, "application/octet-stream") || !authenticate(response, request)) {
+    if (!validateContentType(response, request, "application/octet-stream")) {
+      BOOST_LOG(warning) << "UploadWorld: rejected request because its Content-Type is invalid";
+      return;
+    }
+    if (!authenticate(response, request)) {
+      BOOST_LOG(warning) << "UploadWorld: rejected unauthenticated request";
       return;
     }
 
@@ -1161,8 +1183,13 @@ namespace confighttp {
 
     auto query = request->parse_query_string();
     auto name_entry = query.find("name");
+    const auto upload_name = name_entry == query.end() ? std::string {} : name_entry->second;
+    const auto reject = [&](const std::string &reason) {
+      BOOST_LOG(warning) << "UploadWorld: rejected upload ["sv << upload_name << "]: "sv << reason;
+      bad_request(response, request, reason);
+    };
     if (name_entry == query.end() || name_entry->second.empty() || name_entry->second.size() > 128) {
-      bad_request(response, request, "A GLB filename is required");
+      reject("A GLB filename is required");
       return;
     }
 
@@ -1170,12 +1197,13 @@ namespace confighttp {
     if (file_name.filename() != file_name || file_name == "." || file_name == ".." ||
         (!boost::iequals(file_name.extension().string(), ".glb") &&
          !boost::iequals(file_name.extension().string(), ".zip"))) {
-      bad_request(response, request, "Only .glb and .zip filenames are allowed");
+      reject("Only .glb and .zip filenames are allowed");
       return;
     }
 
     std::string contents;
     contents.assign(std::istreambuf_iterator<char> {request->content}, std::istreambuf_iterator<char> {});
+    BOOST_LOG(info) << "UploadWorld: processing ["sv << file_name.string() << "] ("sv << contents.size() << " bytes)";
 
     try {
       auto directory = world_background::worlds_directory();
@@ -1183,7 +1211,7 @@ namespace confighttp {
 
       if (boost::iequals(file_name.extension().string(), ".glb")) {
         if (contents.size() < 12 || contents.compare(0, 4, "glTF") != 0) {
-          bad_request(response, request, "The uploaded file is not a GLB 2.0 file");
+          reject("The uploaded file is not a GLB 2.0 file");
           return;
         }
         const auto read_u32 = [&contents](std::size_t offset) {
@@ -1193,7 +1221,7 @@ namespace confighttp {
                  static_cast<std::uint32_t>(static_cast<unsigned char>(contents[offset + 3])) << 24;
         };
         if (read_u32(4) != 2 || read_u32(8) != contents.size()) {
-          bad_request(response, request, "The uploaded GLB has an invalid version or length");
+          reject("The uploaded GLB has an invalid version or length");
           return;
         }
         auto destination = directory / file_name;
@@ -1203,17 +1231,20 @@ namespace confighttp {
           output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
           if (!output) {
             fs::remove(temporary);
-            bad_request(response, request, "Failed to write the uploaded GLB");
+            server_error(response, "Failed to write the uploaded GLB");
+            BOOST_LOG(error) << "UploadWorld: failed to write ["sv << temporary << ']';
             return;
           }
         }
         if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
           const auto winerr = GetLastError();
           fs::remove(temporary);
-          BOOST_LOG(error) << "UploadWorld: MoveFileExW failed with error " << winerr;
-          response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+          const auto reason = "MoveFileExW failed with Windows error " + std::to_string(winerr);
+          BOOST_LOG(error) << "UploadWorld: "sv << reason;
+          server_error(response, reason);
           return;
         }
+        BOOST_LOG(info) << "UploadWorld: GLB upload completed at ["sv << destination << ']';
         send_response(response, {{"status", true}, {"name", file_name.string()}});
         return;
       }
@@ -1224,7 +1255,7 @@ namespace confighttp {
       constexpr std::size_t max_file_count = 256;
       constexpr std::size_t max_compression_ratio = 100;
       if (contents.size() > max_zip_size) {
-        bad_request(response, request, "The ZIP archive exceeds the 128 MB limit");
+        reject("The ZIP archive exceeds the 128 MB limit");
         return;
       }
 
@@ -1251,18 +1282,18 @@ namespace confighttp {
         }
       }
       if (eocd == std::string::npos) {
-        bad_request(response, request, "The uploaded file is not a valid ZIP archive");
+        reject("The uploaded file is not a valid ZIP archive");
         return;
       }
       if (read_u16(eocd + 4) != 0 || read_u16(eocd + 6) != 0) {
-        bad_request(response, request, "Multi-disk ZIP archives are not allowed");
+        reject("Multi-disk ZIP archives are not allowed");
         return;
       }
       const auto entry_count = read_u16(eocd + 10);
       const auto central_size = read_u32(eocd + 12);
       const auto central_offset = read_u32(eocd + 16);
       if (entry_count == 0 || entry_count > max_file_count || central_offset + central_size > contents.size()) {
-        bad_request(response, request, "The ZIP archive exceeds the allowed file count or is invalid");
+        reject("The ZIP archive exceeds the allowed file count or is invalid");
         return;
       }
 
@@ -1280,7 +1311,7 @@ namespace confighttp {
       std::size_t position = central_offset;
       for (std::uint16_t index = 0; index < entry_count; ++index) {
         if (position + 46 > contents.size() || read_u32(position) != 0x02014b50) {
-          bad_request(response, request, "The ZIP central directory is invalid");
+          reject("The ZIP central directory is invalid");
           return;
         }
         const auto flags = read_u16(position + 8);
@@ -1294,28 +1325,28 @@ namespace confighttp {
         const auto local_offset = read_u32(position + 42);
         position += 46;
         if (position + name_length > contents.size()) {
-          bad_request(response, request, "The ZIP entry name is invalid");
+          reject("The ZIP entry name is invalid");
           return;
         }
         std::string name(contents.data() + position, name_length);
         position += name_length + extra_length + comment_length;
 
         if ((flags & 0x0001) != 0) {
-          bad_request(response, request, "Encrypted ZIP entries are not allowed");
+          reject("Encrypted ZIP entries are not allowed");
           return;
         }
         if (method != 0 && method != 8) {
-          bad_request(response, request, "Unsupported ZIP compression method");
+          reject("Unsupported ZIP compression method");
           return;
         }
         if (name.empty() || name.find('\\') != std::string::npos || name.front() == '/' ||
             name.find(':') != std::string::npos || name.find("..") != std::string::npos) {
-          bad_request(response, request, "Unsafe ZIP entry path");
+          reject("Unsafe ZIP entry path");
           return;
         }
         const auto unix_mode = (attributes >> 16) & 0xffff;
         if ((unix_mode & 0170000) == 0120000) {
-          bad_request(response, request, "Symlinks are not allowed in ZIP archives");
+          reject("Symlinks are not allowed in ZIP archives");
           return;
         }
         if (name.back() == '/') continue;
@@ -1325,20 +1356,20 @@ namespace confighttp {
         if (!boost::iequals(extension, ".glb") && !boost::iequals(extension, ".gltf") &&
             !boost::iequals(extension, ".bin") && !boost::iequals(extension, ".png") &&
             !boost::iequals(extension, ".jpg") && !boost::iequals(extension, ".jpeg")) {
-          bad_request(response, request, "ZIP contains a file type that is not allowed");
+          reject("ZIP contains a file type that is not allowed");
           return;
         }
         if (uncompressed > max_per_file) {
-          bad_request(response, request, "A ZIP entry exceeds the per-file size limit");
+          reject("A ZIP entry exceeds the per-file size limit");
           return;
         }
         total_uncompressed += uncompressed;
         if (total_uncompressed > max_uncompressed_size) {
-          bad_request(response, request, "The ZIP archive exceeds the uncompressed size limit");
+          reject("The ZIP archive exceeds the uncompressed size limit");
           return;
         }
         if (uncompressed > 0 && compressed > 0 && uncompressed / compressed > max_compression_ratio) {
-          bad_request(response, request, "The ZIP archive exceeds the compression ratio limit");
+          reject("The ZIP archive exceeds the compression ratio limit");
           return;
         }
         entries.push_back({std::move(name), method, compressed, uncompressed, local_offset, attributes});
@@ -1350,7 +1381,7 @@ namespace confighttp {
         if (boost::iequals(extension, ".glb") || boost::iequals(extension, ".gltf")) ++model_count;
       }
       if (model_count != 1) {
-        bad_request(response, request, "The ZIP must contain exactly one .glb or .gltf model");
+        reject("The ZIP must contain exactly one .glb or .gltf model");
         return;
       }
 
@@ -1401,11 +1432,16 @@ namespace confighttp {
 
       fs::remove_all(destination);
       fs::rename(temporary, destination);
+      BOOST_LOG(info) << "UploadWorld: ZIP extraction completed at ["sv << destination << ']';
       send_response(response, {{"status", true}, {"name", archive_stem}});
     }
     catch (const fs::filesystem_error &e) {
-      BOOST_LOG(error) << "UploadWorld: "sv << e.what();
-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+      BOOST_LOG(error) << "UploadWorld: storage failed for ["sv << upload_name << "]: "sv << e.what();
+      server_error(response, e.what());
+    }
+    catch (const std::exception &e) {
+      BOOST_LOG(error) << "UploadWorld: processing failed for ["sv << upload_name << "]: "sv << e.what();
+      server_error(response, e.what());
     }
   }
 
@@ -1420,6 +1456,19 @@ namespace confighttp {
       return;
     }
     send_response(response, {{"status", true}, {"position", *position}});
+  }
+
+  void getWorldStatus(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    send_response(response, {
+      {"status", true},
+      {"renderer", world_background::status()},
+      {"enabled", config::world_background.enabled},
+      {"selected", config::world_background.selected_world}
+    });
   }
 
   void resetWorldCamera(resp_https_t response, req_https_t request) {
@@ -1951,6 +2000,7 @@ namespace confighttp {
 #ifdef _WIN32
     server.resource["^/api/worlds$"]["GET"] = getWorlds;
     server.resource["^/api/worlds/upload$"]["POST"] = uploadWorld;
+    server.resource["^/api/world/status$"]["GET"] = getWorldStatus;
     server.resource["^/api/world/camera$"]["GET"] = getWorldCamera;
     server.resource["^/api/world/camera/reset$"]["POST"] = resetWorldCamera;
     server.resource["^/api/world/camera/frame$"]["POST"] = updateWorldPhoneCamera;
