@@ -853,7 +853,7 @@ namespace world_background {
           check_hr(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder), "WIC CreateDecoderFromStream");
           check_hr(decoder->GetFrame(0, &frame), "WIC GetFrame");
           check_hr(factory->CreateFormatConverter(&converter), "WIC CreateFormatConverter");
-          check_hr(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, 0.0, WICBitmapPaletteTypeCustom), "WIC Initialize converter");
+          check_hr(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom), "WIC Initialize converter");
           UINT width = 0;
           UINT height = 0;
           check_hr(converter->GetSize(&width, &height), "WIC GetSize");
