@@ -1277,7 +1277,8 @@ namespace confighttp {
       std::vector<zip_entry_t> entries;
       entries.reserve(entry_count);
       std::size_t total_uncompressed = 0;
-      for (std::uint16_t index = 0, position = central_offset; index < entry_count; ++index) {
+      std::size_t position = central_offset;
+      for (std::uint16_t index = 0; index < entry_count; ++index) {
         if (position + 46 > contents.size() || read_u32(position) != 0x02014b50) {
           bad_request(response, request, "The ZIP central directory is invalid");
           return;
