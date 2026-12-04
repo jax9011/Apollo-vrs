@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -51,6 +52,10 @@ namespace world_background {
     constexpr auto state_file_name = "world_background.state";
     constexpr auto window_class_name = L"ApolloWorldBackgroundWindow";
     constexpr std::size_t max_scene_depth = 128;
+
+    std::mutex phone_camera_mutex;
+    std::vector<std::uint8_t> phone_camera_frame;
+    std::chrono::steady_clock::time_point phone_camera_last_frame;
 
     struct camera_t {
       std::array<float, 3> position {0.0f, 0.0f, 3.0f};
@@ -522,23 +527,39 @@ namespace world_background {
       void load_world() {
         const auto &world_name = config::world_background.selected_world;
         const std::filesystem::path file_name {world_name};
-        if (world_name.empty() || file_name.filename() != file_name || file_name == "." || file_name == ".." ||
-            !boost::iequals(file_name.extension().string(), ".glb")) {
+        if (world_name.empty() || file_name.filename() != file_name || file_name == "." || file_name == "..") {
           throw std::runtime_error("The selected world filename is invalid");
         }
 
-        const auto file_path = worlds_directory() / file_name;
+        auto world_folder = worlds_directory();
+        std::filesystem::path file_path;
+        if (boost::iequals(file_name.extension().string(), ".glb")) {
+          file_path = worlds_directory() / file_name;
+        } else {
+          world_folder /= file_name;
+          for (const auto &entry : std::filesystem::directory_iterator(world_folder)) {
+            if (entry.is_regular_file() &&
+                (boost::iequals(entry.path().extension().string(), ".glb") ||
+                 boost::iequals(entry.path().extension().string(), ".gltf"))) {
+              file_path = entry.path();
+              break;
+            }
+          }
+          if (file_path.empty()) {
+            throw std::runtime_error("The selected world directory contains no GLB or GLTF model");
+          }
+        }
         std::ifstream input(file_path, std::ios::binary);
         if (!input) {
-          throw std::runtime_error("Unable to open the selected GLB world");
+          throw std::runtime_error("Unable to open the selected world");
         }
         std::string contents {std::istreambuf_iterator<char> {input}, std::istreambuf_iterator<char> {}};
         if (contents.empty()) {
-          throw std::runtime_error("The selected GLB world is empty");
+          throw std::runtime_error("The selected world is empty");
         }
 
         cgltf_options options {};
-        options.type = cgltf_file_type_glb;
+        options.type = boost::iequals(file_path.extension().string(), ".glb") ? cgltf_file_type_glb : cgltf_file_type_gltf;
         cgltf_data *data = nullptr;
         auto result = cgltf_parse(&options, contents.data(), contents.size(), &data);
         if (result != cgltf_result_success || !data) {
@@ -547,7 +568,35 @@ namespace world_background {
         const auto data_guard = std::unique_ptr<cgltf_data, decltype(&cgltf_free)> {data, cgltf_free};
         for (cgltf_size index = 0; index < data->buffers_count; ++index) {
           if (data->buffers[index].uri && data->buffers[index].uri[0] != '\0') {
-            throw std::runtime_error("The GLB world references an external buffer");
+            const std::string uri {data->buffers[index].uri};
+            if (uri.find("://") != std::string::npos || uri.find("data:") == 0 ||
+                uri.find('\\') != std::string::npos || uri.find("..") != std::string::npos ||
+                uri.find(':') != std::string::npos || uri.front() == '/') {
+              throw std::runtime_error("The world references an unsafe external buffer");
+            }
+            const auto resolved = std::filesystem::weakly_canonical(world_folder / uri);
+            auto folder = std::filesystem::weakly_canonical(world_folder);
+            auto relative = std::filesystem::relative(resolved, folder);
+            if (relative.empty() || *relative.begin() == "..") {
+              throw std::runtime_error("The world references a buffer outside its folder");
+            }
+          }
+        }
+        for (cgltf_size index = 0; index < data->images_count; ++index) {
+          const auto uri = data->images[index].uri;
+          if (uri && uri[0] != '\0') {
+            const std::string image_uri {uri};
+            if (image_uri.find("://") != std::string::npos || image_uri.find("data:") == 0 ||
+                image_uri.find('\\') != std::string::npos || image_uri.find("..") != std::string::npos ||
+                image_uri.find(':') != std::string::npos || image_uri.front() == '/') {
+              throw std::runtime_error("The world references an unsafe external texture");
+            }
+            const auto resolved = std::filesystem::weakly_canonical(world_folder / image_uri);
+            auto folder = std::filesystem::weakly_canonical(world_folder);
+            auto relative = std::filesystem::relative(resolved, folder);
+            if (relative.empty() || *relative.begin() == "..") {
+              throw std::runtime_error("The world references a texture outside its folder");
+            }
           }
         }
         result = cgltf_load_buffers(&options, data, file_path.string().c_str());
@@ -560,14 +609,14 @@ namespace world_background {
         }
         const auto scene = data->scene ? data->scene : &data->scenes[0];
         for (cgltf_size index = 0; index < scene->nodes_count; ++index) {
-          load_node(data, scene->nodes[index], 0);
+          load_node(data, scene->nodes[index], 0, world_folder);
         }
         if (draws.empty()) {
           throw std::runtime_error("The selected GLB world contains no triangle meshes");
         }
       }
 
-      void load_node(cgltf_data *data, cgltf_node *node, std::size_t depth) {
+      void load_node(cgltf_data *data, cgltf_node *node, std::size_t depth, const std::filesystem::path &world_folder) {
         if (depth > max_scene_depth) {
           throw std::runtime_error("The GLB scene hierarchy is too deep");
         }
@@ -579,15 +628,15 @@ namespace world_background {
             if (primitive.type != cgltf_primitive_type_triangles) {
               continue;
             }
-            load_primitive(data, primitive, transform);
+            load_primitive(data, primitive, transform, world_folder);
           }
         }
         for (cgltf_size index = 0; index < node->children_count; ++index) {
-          load_node(data, node->children[index], depth + 1);
+          load_node(data, node->children[index], depth + 1, world_folder);
         }
       }
 
-      void load_primitive(cgltf_data *data, const cgltf_primitive &primitive, const float transform[16]) {
+      void load_primitive(cgltf_data *data, const cgltf_primitive &primitive, const float transform[16], const std::filesystem::path &world_folder) {
         const cgltf_accessor *positions = nullptr;
         const cgltf_accessor *normals = nullptr;
         const cgltf_accessor *texcoords = nullptr;
@@ -687,7 +736,7 @@ namespace world_background {
           );
           const auto texture = primitive.material->pbr_metallic_roughness.base_color_texture.texture;
           if (texture && texture->image) {
-            draw.texture = load_texture(texture->image);
+            draw.texture = load_texture(texture->image, world_folder);
           }
         }
 
@@ -702,20 +751,34 @@ namespace world_background {
         check_hr(device->CreateBuffer(&buffer_desc, &material_data, &draw.material), "CreateBuffer(material)");
       }
 
-      ID3D11ShaderResourceView *load_texture(const cgltf_image *image) {
-        if (!image->buffer_view || !image->buffer_view->buffer || !image->buffer_view->buffer->data) {
-          BOOST_LOG(warning) << "3D World: Skipping a non-embedded base-color texture";
+      ID3D11ShaderResourceView *load_texture(const cgltf_image *image, const std::filesystem::path &world_folder) {
+        const BYTE *bytes = nullptr;
+        std::vector<BYTE> file_bytes;
+        std::size_t byte_count = 0;
+        if (image->uri && image->uri[0] != '\0') {
+          const auto resolved = std::filesystem::weakly_canonical(world_folder / image->uri);
+          std::ifstream input(resolved, std::ios::binary);
+          file_bytes.assign(std::istreambuf_iterator<char> {input}, std::istreambuf_iterator<char> {});
+          if (!input && file_bytes.empty()) {
+            BOOST_LOG(warning) << "3D World: Skipping a missing base-color texture";
+            return nullptr;
+          }
+          bytes = file_bytes.data();
+          byte_count = file_bytes.size();
+        } else if (image->buffer_view && image->buffer_view->buffer && image->buffer_view->buffer->data) {
+          const auto *buffer_view = image->buffer_view;
+          if (buffer_view->offset > buffer_view->buffer->size ||
+              buffer_view->size > buffer_view->buffer->size - buffer_view->offset ||
+              buffer_view->size > UINT_MAX) {
+            BOOST_LOG(warning) << "3D World: Skipping an invalid base-color texture";
+            return nullptr;
+          }
+          bytes = static_cast<const BYTE *>(buffer_view->buffer->data) + buffer_view->offset;
+          byte_count = buffer_view->size;
+        } else {
+          BOOST_LOG(warning) << "3D World: Skipping an unsupported base-color texture";
           return nullptr;
         }
-        const auto *buffer_view = image->buffer_view;
-        if (buffer_view->offset > buffer_view->buffer->size ||
-            buffer_view->size > buffer_view->buffer->size - buffer_view->offset ||
-            buffer_view->size > UINT_MAX) {
-          BOOST_LOG(warning) << "3D World: Skipping an invalid base-color texture";
-          return nullptr;
-        }
-
-        const auto *bytes = static_cast<const BYTE *>(buffer_view->buffer->data) + buffer_view->offset;
         auto *factory = static_cast<IWICImagingFactory *>(nullptr);
         check_hr(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)), "CoCreateInstance(WIC)");
         IWICStream *stream = nullptr;
@@ -736,7 +799,7 @@ namespace world_background {
 
         try {
           check_hr(factory->CreateStream(&stream), "WIC CreateStream");
-          check_hr(stream->InitializeFromMemory(const_cast<BYTE *>(bytes), static_cast<DWORD>(buffer_view->size)), "WIC InitializeFromMemory");
+          check_hr(stream->InitializeFromMemory(const_cast<BYTE *>(bytes), static_cast<DWORD>(byte_count)), "WIC InitializeFromMemory");
           check_hr(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder), "WIC CreateDecoderFromStream");
           check_hr(decoder->GetFrame(0, &frame), "WIC GetFrame");
           check_hr(factory->CreateFormatConverter(&converter), "WIC CreateFormatConverter");
@@ -771,6 +834,63 @@ namespace world_background {
           throw;
         }
         cleanup();
+        return view;
+      }
+
+      ID3D11ShaderResourceView *load_phone_texture(const std::vector<std::uint8_t> &bytes) {
+        if (bytes.empty()) return nullptr;
+        auto *factory = static_cast<IWICImagingFactory *>(nullptr);
+        check_hr(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)), "CoCreateInstance(WIC)");
+        IWICStream *stream = nullptr;
+        IWICBitmapDecoder *decoder = nullptr;
+        IWICBitmapFrameDecode *frame = nullptr;
+        IWICFormatConverter *converter = nullptr;
+        ID3D11Texture2D *texture = nullptr;
+        ID3D11ShaderResourceView *view = nullptr;
+        try {
+          check_hr(factory->CreateStream(&stream), "WIC CreateStream");
+          check_hr(stream->InitializeFromMemory(const_cast<BYTE *>(bytes.data()), static_cast<DWORD>(bytes.size())), "WIC InitializeFromMemory");
+          check_hr(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder), "WIC CreateDecoderFromStream");
+          check_hr(decoder->GetFrame(0, &frame), "WIC GetFrame");
+          check_hr(factory->CreateFormatConverter(&converter), "WIC CreateFormatConverter");
+          check_hr(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, 0.0, WICBitmapPaletteTypeCustom), "WIC Initialize converter");
+          UINT width = 0;
+          UINT height = 0;
+          check_hr(converter->GetSize(&width, &height), "WIC GetSize");
+          if (!width || !height || width > UINT_MAX / 4 || height > UINT_MAX / (width * 4)) throw std::runtime_error("Invalid phone camera frame size");
+          std::vector<BYTE> pixels(static_cast<std::size_t>(width) * height * 4);
+          check_hr(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()), "WIC CopyPixels");
+          D3D11_TEXTURE2D_DESC desc {};
+          desc.Width = width;
+          desc.Height = height;
+          desc.MipLevels = 1;
+          desc.ArraySize = 1;
+          desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+          desc.SampleDesc.Count = 1;
+          desc.Usage = D3D11_USAGE_DEFAULT;
+          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+          D3D11_SUBRESOURCE_DATA data {};
+          data.pSysMem = pixels.data();
+          data.SysMemPitch = width * 4;
+          check_hr(device->CreateTexture2D(&desc, &data, &texture), "CreateTexture2D(phone)");
+          check_hr(device->CreateShaderResourceView(texture, nullptr, &view), "CreateShaderResourceView(phone)");
+        }
+        catch (...) {
+          release(view);
+          release(texture);
+          release(converter);
+          release(frame);
+          release(decoder);
+          release(stream);
+          release(factory);
+          throw;
+        }
+        release(texture);
+        release(converter);
+        release(frame);
+        release(decoder);
+        release(stream);
+        release(factory);
         return view;
       }
 
@@ -933,6 +1053,50 @@ namespace world_background {
         depth_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         depth_desc.DepthFunc = D3D11_COMPARISON_LESS;
         check_hr(device->CreateDepthStencilState(&depth_desc, &depth_state), "CreateDepthStencilState");
+
+        D3D11_BLEND_DESC blend_desc {};
+        blend_desc.AlphaToCoverageEnable = FALSE;
+        blend_desc.IndependentBlendEnable = FALSE;
+        blend_desc.RenderTarget[0].BlendEnable = TRUE;
+        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        check_hr(device->CreateBlendState(&blend_desc, &blend_state), "CreateBlendState");
+
+        constexpr vertex_t phone_vertices[] {
+          {{-1.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}},
+          {{1.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},
+          {{-1.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
+          {{1.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}},
+        };
+        constexpr std::uint32_t phone_indices[] {0, 1, 2, 2, 1, 3};
+        D3D11_BUFFER_DESC phone_buffer {};
+        phone_buffer.Usage = D3D11_USAGE_DEFAULT;
+        phone_buffer.ByteWidth = sizeof(phone_vertices);
+        phone_buffer.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA phone_data {};
+        phone_data.pSysMem = phone_vertices;
+        check_hr(device->CreateBuffer(&phone_buffer, &phone_data, &phone_draw.vertices), "CreateBuffer(phone vertex)");
+        phone_buffer.ByteWidth = sizeof(phone_indices);
+        phone_buffer.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        phone_data.pSysMem = phone_indices;
+        check_hr(device->CreateBuffer(&phone_buffer, &phone_data, &phone_draw.indices), "CreateBuffer(phone index)");
+        phone_draw.index_count = 6;
+        material_constants_t phone_material {};
+        phone_material.base_color[0] = 1.0f;
+        phone_material.base_color[1] = 1.0f;
+        phone_material.base_color[2] = 1.0f;
+        phone_material.base_color[3] = 1.0f;
+        phone_buffer = {};
+        phone_buffer.Usage = D3D11_USAGE_DEFAULT;
+        phone_buffer.ByteWidth = sizeof(phone_material);
+        phone_buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        phone_data.pSysMem = &phone_material;
+        check_hr(device->CreateBuffer(&phone_buffer, &phone_data, &phone_draw.material), "CreateBuffer(phone material)");
       }
 
       void create_white_texture() {
@@ -969,6 +1133,14 @@ namespace world_background {
         if (!SetWindowLongPtrW(window, GWL_STYLE, (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD | WS_VISIBLE) &&
             GetLastError() != ERROR_SUCCESS) {
           throw std::runtime_error("Unable to set the world window style");
+        }
+        if (config::world_background.opacity < 1.0) {
+          const auto ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+          SetWindowLongPtrW(window, GWL_EXSTYLE, ex_style | WS_EX_LAYERED | WS_EX_NOACTIVATE);
+          const auto alpha = static_cast<BYTE>(std::clamp(config::world_background.opacity, 0.0, 1.0) * 255.0);
+          if (!SetLayeredWindowAttributes(window, 0, alpha, LWA_ALPHA)) {
+            throw std::runtime_error("Unable to enable desktop background opacity");
+          }
         }
 
         POINT origin {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
@@ -1067,7 +1239,8 @@ namespace world_background {
       }
 
       void render_frame() {
-        const float clear_color[] {0.0f, 0.0f, 0.0f, 1.0f};
+        const float opacity = static_cast<float>(std::clamp(config::world_background.opacity, 0.0, 1.0));
+        const float clear_color[] {0.0f, 0.0f, 0.0f, opacity};
         context->OMSetRenderTargets(1, &render_target, depth_view);
         context->ClearRenderTargetView(render_target, clear_color);
         context->ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
@@ -1083,6 +1256,37 @@ namespace world_background {
         context->PSSetShader(pixel_shader, nullptr, 0);
         context->PSSetSamplers(0, 1, &sampler);
         context->OMSetDepthStencilState(depth_state, 0);
+        context->OMSetBlendState(blend_state, nullptr, 0xffffffff);
+
+        const auto background_source = config::world_background.background_source;
+        bool phone_feed_visible = false;
+        if (background_source == "phone") {
+          std::vector<std::uint8_t> latest;
+          bool fresh = false;
+          {
+            std::lock_guard lock(phone_camera_mutex);
+            fresh = !phone_camera_frame.empty() &&
+                    std::chrono::steady_clock::now() - phone_camera_last_frame < std::chrono::seconds(5);
+            if (fresh) latest = phone_camera_frame;
+          }
+          if (fresh) {
+            if (latest != phone_frame_snapshot) {
+              phone_frame_snapshot = latest;
+              release(phone_draw.texture);
+              try {
+                phone_draw.texture = load_phone_texture(phone_frame_snapshot);
+              }
+              catch (const std::exception &e) {
+                BOOST_LOG(warning) << "3D World: Unable to decode phone camera frame: "sv << e.what();
+                phone_frame_snapshot.clear();
+              }
+            }
+            phone_feed_visible = phone_draw.texture != nullptr;
+          } else {
+            phone_frame_snapshot.clear();
+            release(phone_draw.texture);
+          }
+        }
 
         camera_t current_camera;
         {
@@ -1090,13 +1294,17 @@ namespace world_background {
           current_camera = camera;
         }
         const float aspect = viewport.Width / viewport.Height;
-        const auto transform = view_projection(current_camera, aspect);
-        scene_constants_t constants;
-        std::copy(std::begin(transform), std::end(transform), constants.view_projection);
-        context->UpdateSubresource(scene_constants, 0, nullptr, &constants, 0, 0);
-        context->VSSetConstantBuffers(0, 1, &scene_constants);
-
-        for (const auto &draw : draws) {
+        const matrix_t identity {
+          1.0f, 0.0f, 0.0f, 0.0f,
+          0.0f, 1.0f, 0.0f, 0.0f,
+          0.0f, 0.0f, 1.0f, 0.0f,
+          0.0f, 0.0f, 0.0f, 1.0f
+        };
+        const auto transform = (background_source == "phone" && phone_feed_visible)
+                                 ? identity
+                                 : view_projection(current_camera, aspect);
+        if (background_source == "phone" && phone_feed_visible) {
+          auto &draw = phone_draw;
           const UINT stride = sizeof(vertex_t);
           const UINT offset = 0;
           context->IASetVertexBuffers(0, 1, &draw.vertices, &stride, &offset);
@@ -1105,6 +1313,25 @@ namespace world_background {
           auto *texture = draw.texture ? draw.texture : white_texture;
           context->PSSetShaderResources(0, 1, &texture);
           context->DrawIndexed(draw.index_count, 0, 0);
+          check_hr(swap_chain->Present(1, 0), "Present");
+          return;
+        }
+        scene_constants_t constants;
+        std::copy(std::begin(transform), std::end(transform), constants.view_projection);
+        context->UpdateSubresource(scene_constants, 0, nullptr, &constants, 0, 0);
+        context->VSSetConstantBuffers(0, 1, &scene_constants);
+
+        if (background_source != "wallpaper" && !(background_source == "phone" && phone_feed_visible)) {
+          for (const auto &draw : draws) {
+            const UINT stride = sizeof(vertex_t);
+            const UINT offset = 0;
+            context->IASetVertexBuffers(0, 1, &draw.vertices, &stride, &offset);
+            context->IASetIndexBuffer(draw.indices, DXGI_FORMAT_R32_UINT, 0);
+            context->PSSetConstantBuffers(1, 1, &draw.material);
+            auto *texture = draw.texture ? draw.texture : white_texture;
+            context->PSSetShaderResources(0, 1, &texture);
+            context->DrawIndexed(draw.index_count, 0, 0);
+          }
         }
 
         check_hr(swap_chain->Present(1, 0), "Present");
@@ -1127,6 +1354,10 @@ namespace world_background {
       }
 
       void release_resources() {
+        release(phone_draw.vertices);
+        release(phone_draw.indices);
+        release(phone_draw.texture);
+        release(phone_draw.material);
         for (auto &draw : draws) {
           release(draw.vertices);
           release(draw.indices);
@@ -1136,6 +1367,7 @@ namespace world_background {
         release(white_texture);
         release(sampler);
         release(depth_state);
+        release(blend_state);
         release(scene_constants);
         release(input_layout);
         release(vertex_shader);
@@ -1164,7 +1396,10 @@ namespace world_background {
       ID3D11Buffer *scene_constants {};
       ID3D11SamplerState *sampler {};
       ID3D11DepthStencilState *depth_state {};
+      ID3D11BlendState *blend_state {};
       ID3D11ShaderResourceView *white_texture {};
+      draw_t phone_draw;
+      std::vector<std::uint8_t> phone_frame_snapshot;
       std::vector<draw_t> draws;
     };
 
@@ -1335,5 +1570,24 @@ namespace world_background {
     }
     std::lock_guard lock(camera_mutex);
     return camera.position;
+  }
+
+  void update_phone_camera_frame(const void *bytes, std::size_t size) {
+    if (!bytes || size == 0) return;
+    std::lock_guard lock(phone_camera_mutex);
+    const auto *begin = static_cast<const std::uint8_t *>(bytes);
+    phone_camera_frame.assign(begin, begin + size);
+    phone_camera_last_frame = std::chrono::steady_clock::now();
+  }
+
+  void clear_phone_camera_frame() {
+    std::lock_guard lock(phone_camera_mutex);
+    phone_camera_frame.clear();
+  }
+
+  bool phone_camera_feed_active() {
+    std::lock_guard lock(phone_camera_mutex);
+    return !phone_camera_frame.empty() &&
+           std::chrono::steady_clock::now() - phone_camera_last_frame < std::chrono::seconds(5);
   }
 }  // namespace world_background

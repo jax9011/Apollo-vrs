@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Apollo Phone Camera</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="./assets/css/bootstrap.min.css">
+</head>
+<body>
+  <main class="container py-4">
+    <h1>Phone Camera</h1>
+    <div id="notice" class="alert alert-info">Camera access requires HTTPS. Accept the Apollo certificate warning before opening this page.</div>
+    <div id="error" class="alert alert-danger d-none"></div>
+    <video id="preview" autoplay playsinline muted class="w-100 mb-3"></video>
+    <canvas id="frame" class="d-none"></canvas>
+    <div class="d-flex gap-2">
+      <button id="start" class="btn btn-primary">Start camera</button>
+      <button id="stop" class="btn btn-danger" disabled>Stop camera</button>
+    </div>
+  </main>
+  <script type="module">
+    const preview = document.querySelector('#preview')
+    const canvas = document.querySelector('#frame')
+    const start = document.querySelector('#start')
+    const stop = document.querySelector('#stop')
+    const notice = document.querySelector('#notice')
+    const error = document.querySelector('#error')
+    let stream = null
+    let timer = null
+
+    function showError(message) {
+      error.textContent = message
+      error.classList.remove('d-none')
+    }
+
+    async function sendFrame() {
+      if (!stream) return
+      const width = 960
+      const height = Math.round(preview.videoHeight * width / preview.videoWidth)
+      if (!preview.videoWidth || !height) return
+      canvas.width = width
+      canvas.height = height
+      canvas.getContext('2d').drawImage(preview, 0, 0, width, height)
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.72))
+      if (!blob) return
+      try {
+        const response = await fetch('./api/world/camera/frame', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {'Content-Type': 'image/jpeg'},
+          body: blob,
+        })
+        const result = await response.json()
+        if (!response.ok || !result.status) throw new Error(result.error || 'Frame rejected')
+        notice.textContent = 'Camera feed active'
+        notice.className = 'alert alert-success'
+      } catch (reason) {
+        showError(reason.message)
+      }
+    }
+
+    start.addEventListener('click', async () => {
+      error.classList.add('d-none')
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {facingMode: 'environment', width: {ideal: 1280}, height: {ideal: 720}},
+          audio: false,
+        })
+        preview.srcObject = stream
+        start.disabled = true
+        stop.disabled = false
+        timer = window.setInterval(sendFrame, 250)
+      } catch (reason) {
+        showError(reason.message || 'Unable to access the phone camera')
+      }
+    })
+
+    async function stopCamera() {
+      if (timer) window.clearInterval(timer)
+      timer = null
+      if (stream) stream.getTracks().forEach(track => track.stop())
+      stream = null
+      preview.srcObject = null
+      start.disabled = false
+      stop.disabled = true
+      notice.textContent = 'Camera feed stopped'
+      notice.className = 'alert alert-info'
+      try {
+        await fetch('./api/world/camera/stop', {
+          method: 'POST',
+          credentials: 'include',
+        })
+      } catch (_) {}
+    }
+
+    stop.addEventListener('click', stopCamera)
+    window.addEventListener('beforeunload', stopCamera)
+  </script>
+</body>
+</html>

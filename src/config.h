@@ -225,6 +225,9 @@ namespace config {
     std::string camera_start_position;
     double camera_speed;
     double fov;
+    double opacity;
+    bool phone_camera_enabled;
+    std::string background_source;
   };
 #endif
 

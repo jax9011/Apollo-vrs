@@ -32,14 +32,36 @@
 
       <div class="mb-3">
         <label class="form-label" for="worldFile">Upload a GLB world</label>
-        <input class="form-control" type="file" id="worldFile" accept=".glb,model/gltf-binary" @change="upload">
-        <div class="form-text">Maximum file size: 128 MB.</div>
+        <input class="form-control" type="file" id="worldFile" accept=".glb,.zip,model/gltf-binary,application/zip" @change="upload">
+        <div class="form-text">Maximum archive size: 128 MB. ZIP files may contain a GLB/GLTF, BIN files, and PNG/JPG textures.</div>
       </div>
 
       <div class="form-check mb-3">
         <input class="form-check-input" type="checkbox" id="hideTaskbar" v-model="settings.hideTaskbar">
         <label class="form-check-label" for="hideTaskbar">Hide the taskbar while streaming</label>
       </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="worldOpacity">World opacity</label>
+        <input class="form-range" type="range" id="worldOpacity" min="0" max="1" step="0.05" v-model.number="settings.opacity">
+        <div class="form-text">{{ Math.round(settings.opacity * 100) }}%</div>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="backgroundSource">Desktop background source</label>
+        <select class="form-select" id="backgroundSource" v-model="settings.backgroundSource">
+          <option value="world">3D world</option>
+          <option value="phone">Phone camera</option>
+          <option value="wallpaper">Original wallpaper</option>
+        </select>
+      </div>
+
+      <div class="form-check mb-3">
+        <input class="form-check-input" type="checkbox" id="phoneCameraEnabled" v-model="settings.phoneCameraEnabled">
+        <label class="form-check-label" for="phoneCameraEnabled">Enable phone camera feed</label>
+      </div>
+
+      <a class="btn btn-outline-primary mb-3" href="./phone-camera" target="_blank">Open phone camera page</a>
 
       <div class="mb-3">
         <label class="form-label" for="cameraStart">Camera start position (X,Y,Z)</label>
@@ -89,6 +111,9 @@
           cameraStart: '0,0,3',
           cameraSpeed: 3,
           fov: 60,
+          opacity: 1,
+          phoneCameraEnabled: false,
+          backgroundSource: 'world',
         },
         message: '',
         error: '',
@@ -117,6 +142,9 @@
           cameraStart: config.world_background_camera_start || '0,0,3',
           cameraSpeed: Number(config.world_background_camera_speed || 3),
           fov: Number(config.world_background_fov || 60),
+          opacity: Math.min(1, Math.max(0, Number(config.world_background_opacity ?? 1))),
+          phoneCameraEnabled: enabled(config.world_background_phone_camera_enabled),
+          backgroundSource: ['world', 'phone', 'wallpaper'].includes(config.world_background_source) ? config.world_background_source : 'world',
         }
         this.loaded = true
       } catch (error) {
@@ -127,8 +155,8 @@
       async upload(event) {
         const file = event.target.files[0]
         if (!file) return
-        if (!file.name.toLowerCase().endsWith('.glb')) {
-          this.error = 'Choose a .glb file'
+        if (!file.name.toLowerCase().endsWith('.glb') && !file.name.toLowerCase().endsWith('.zip')) {
+          this.error = 'Choose a .glb or .zip file'
           event.target.value = ''
           return
         }
@@ -171,6 +199,9 @@
             world_background_camera_start: this.settings.cameraStart,
             world_background_camera_speed: String(this.settings.cameraSpeed),
             world_background_fov: String(this.settings.fov),
+            world_background_opacity: String(this.settings.opacity),
+            world_background_phone_camera_enabled: this.settings.phoneCameraEnabled ? 'enabled' : 'disabled',
+            world_background_source: this.settings.backgroundSource,
           }
           const response = await fetch('./api/config', {
             method: 'POST',

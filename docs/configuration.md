@@ -45,6 +45,24 @@ The equivalent configuration options are `world_background_enabled`,
 `world_background_camera_speed`, and `world_background_fov`. The camera start position is three
 comma-separated coordinates, for example `0,0,3`.
 
+`world_background_opacity` controls desktop-background window opacity from `0.0` to `1.0`
+and defaults to `1.0`. Windows-only implementation uses D3D11 alpha blending and a layered
+WorkerW window when opacity is below 1.0. True wallpaper see-through is not guaranteed on
+Windows 10/11; WorkerW and DWM behavior differs across releases and shell configurations.
+The implementation is the closest available composition behavior and may fall back to uniform
+window opacity. Taskbar hiding/restoration and crash recovery are applied independently.
+
+`world_background_phone_camera_enabled` defaults to `false`. `world_background_source` selects
+`world`, `phone`, or `wallpaper` and defaults to `world`. The phone camera page is available at
+`/phone-camera`; open it on the phone over HTTPS and accept the Apollo self-signed certificate.
+It uses `getUserMedia` and sends JPEG frames through authenticated Web UI POST requests. It is
+not a Moonlight protocol feature and requires no Moonlight client camera channel.
+
+ZIP worlds are extracted to the Apollo `worlds` directory. Archives may contain one `.glb` or
+`.gltf` plus `.bin`, `.png`, `.jpg`, and `.jpeg` files. Apollo rejects unsafe paths, symlinks,
+unsupported compression, and ZIP bombs. External GLTF resources must resolve inside the extracted
+world folder; URLs and paths outside it are rejected.
+
 ## General
 
 ### locale

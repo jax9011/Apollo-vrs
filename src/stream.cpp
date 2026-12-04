@@ -2073,6 +2073,7 @@ namespace stream {
       if (--running_sessions == 0) {
 #ifdef _WIN32
         world_background::stop();
+        world_background::clear_phone_camera_frame();
 #endif
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {

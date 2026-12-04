@@ -23,4 +23,7 @@ namespace world_background {
   void camera_scroll(int delta);
   bool reset_camera();
   std::optional<std::array<float, 3>> camera_position();
+  void update_phone_camera_frame(const void *bytes, std::size_t size);
+  void clear_phone_camera_frame();
+  bool phone_camera_feed_active();
 }  // namespace world_background

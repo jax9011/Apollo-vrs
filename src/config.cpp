@@ -611,6 +611,9 @@ namespace config {
     "0,0,3"s,  // camera start position
     3.0,  // camera speed
     60.0,  // field of view
+    1.0,  // opacity
+    false,  // phone camera enabled
+    "world"s,  // background source
   };
 #endif
 
@@ -1231,6 +1234,9 @@ namespace config {
     string_f(vars, "world_background_camera_start", world_background.camera_start_position);
     double_between_f(vars, "world_background_camera_speed", world_background.camera_speed, {0.1, 100.0});
     double_between_f(vars, "world_background_fov", world_background.fov, {30.0, 120.0});
+    double_between_f(vars, "world_background_opacity", world_background.opacity, {0.0, 1.0});
+    bool_f(vars, "world_background_phone_camera_enabled", world_background.phone_camera_enabled);
+    string_f(vars, "world_background_source", world_background.background_source);
 #endif
 
     path_f(vars, "pkey", nvhttp.pkey);
