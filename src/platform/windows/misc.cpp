@@ -260,6 +260,8 @@ namespace platf {
     if (!SetThreadDesktop(hDesk)) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+      CloseDesktop(hDesk);
+      return nullptr;
     }
 
     CloseDesktop(hDesk);
