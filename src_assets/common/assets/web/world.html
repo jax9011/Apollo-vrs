@@ -63,6 +63,10 @@
 
       <a class="btn btn-outline-primary mb-3" href="./phone-camera" target="_blank">Open phone camera page</a>
 
+      <div class="alert" :class="rendererStatus.startsWith('failed:') ? 'alert-danger' : 'alert-secondary'">
+        <strong>Renderer status:</strong> {{ rendererStatus }}
+      </div>
+
       <div class="mb-3">
         <label class="form-label" for="cameraStart">Camera start position (X,Y,Z)</label>
         <input class="form-control" id="cameraStart" v-model.trim="settings.cameraStart" placeholder="0,0,3">
@@ -102,6 +106,8 @@
       return {
         loaded: false,
         busy: false,
+        statusTimer: null,
+        rendererStatus: 'Checking renderer status...',
         worlds: [],
         configValues: {},
         settings: {
@@ -147,11 +153,26 @@
           backgroundSource: ['world', 'phone', 'wallpaper'].includes(config.world_background_source) ? config.world_background_source : 'world',
         }
         this.loaded = true
+        await this.refreshWorldStatus()
+        this.statusTimer = setInterval(this.refreshWorldStatus, 3000)
       } catch (error) {
         this.error = error.message
       }
     },
+    beforeUnmount() {
+      if (this.statusTimer) clearInterval(this.statusTimer)
+    },
     methods: {
+      async refreshWorldStatus() {
+        try {
+          const response = await fetch('./api/world/status', { credentials: 'include' })
+          const result = await response.json()
+          if (!response.ok || !result.status) throw new Error(result.error || 'Status unavailable')
+          this.rendererStatus = result.renderer
+        } catch (error) {
+          this.rendererStatus = `unavailable: ${error.message}`
+        }
+      },
       async upload(event) {
         const file = event.target.files[0]
         if (!file) return
@@ -175,7 +196,7 @@
             body: file,
           })
           const result = await response.json()
-          if (!response.ok || !result.status) throw new Error(result.error || 'Upload failed')
+          if (!response.ok || !result.status) throw new Error(`Upload rejected: ${result.error || 'Upload failed'}`)
           if (!this.worlds.includes(result.name)) this.worlds.push(result.name)
           this.settings.selected = result.name
           this.message = `Uploaded ${result.name}`
