@@ -2128,6 +2128,7 @@ namespace stream {
       if (++running_sessions == 1) {
         platf::streaming_will_start();
 #ifdef _WIN32
+        BOOST_LOG(info) << "3D World: First streaming session started; invoking world background renderer";
         world_background::start(session.config.monitor.encodingFramerate);
 #endif
         proc::proc.resume();

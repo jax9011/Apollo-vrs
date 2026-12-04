@@ -5,15 +5,18 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
-#include <cstdint>
+#include <string>
 
 namespace world_background {
   std::filesystem::path worlds_directory();
+  std::optional<std::filesystem::path> find_model_file(const std::filesystem::path &directory);
   void recover();
   void start(int stream_fps);
   void stop();
+  std::string status();
 
   bool camera_mode_enabled();
   bool toggle_camera_mode();

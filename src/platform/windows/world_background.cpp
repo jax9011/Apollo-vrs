@@ -77,6 +77,34 @@ namespace world_background {
     camera_t camera;
     std::atomic<bool> camera_mode {};
     std::atomic<bool> renderer_running {};
+    enum class renderer_state_e {
+      stopped,
+      disabled,
+      starting,
+      running,
+      failed
+    };
+    std::atomic<renderer_state_e> renderer_state {renderer_state_e::stopped};
+    std::mutex renderer_error_mutex;
+    std::string renderer_error;
+
+    void set_renderer_failure(const std::string &reason) {
+      {
+        std::lock_guard lock(renderer_error_mutex);
+        renderer_error = reason;
+      }
+      renderer_state.store(renderer_state_e::failed);
+    }
+
+    std::string current_desktop_name() {
+      const auto desktop = GetThreadDesktop(GetCurrentThreadId());
+      std::array<wchar_t, 256> name {};
+      DWORD bytes_needed {};
+      if (!desktop || !GetUserObjectInformationW(desktop, UOI_NAME, name.data(), sizeof(name), &bytes_needed)) {
+        return "unknown";
+      }
+      return platf::to_utf8(name.data());
+    }
 
     struct desktop_state_t {
       std::wstring wallpaper;
@@ -261,32 +289,51 @@ namespace world_background {
     HWND find_worker_window() {
       HWND program_manager = FindWindowW(L"Progman", nullptr);
       if (!program_manager) {
+        BOOST_LOG(error) << "3D World: WorkerW lookup failed: Progman was not found";
         throw std::runtime_error("Unable to find Progman");
       }
+      BOOST_LOG(info) << "3D World: WorkerW lookup found Progman";
       DWORD_PTR result {};
-      SendMessageTimeoutW(program_manager, 0x052C, 0, 0, SMTO_NORMAL, 1000, &result);
+      if (!SendMessageTimeoutW(program_manager, 0x052C, 0, 0, SMTO_NORMAL, 1000, &result)) {
+        BOOST_LOG(warning) << "3D World: Progman did not respond to the WorkerW creation message: "sv << GetLastError();
+      }
 
       HWND worker = nullptr;
+      bool found_after_desktop_view = false;
+      struct worker_search_t {
+        HWND *worker;
+        bool *found_after_desktop_view;
+      } search {&worker, &found_after_desktop_view};
       EnumWindows(
         [](HWND window, LPARAM parameter) -> BOOL {
+          auto *result = reinterpret_cast<worker_search_t *>(parameter);
           auto desktop_view = FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr);
           if (desktop_view) {
             auto next_worker = FindWindowExW(nullptr, window, L"WorkerW", nullptr);
             if (next_worker) {
-              *reinterpret_cast<HWND *>(parameter) = next_worker;
+              *result->worker = next_worker;
+              *result->found_after_desktop_view = true;
               return FALSE;
             }
           }
           return TRUE;
         },
-        reinterpret_cast<LPARAM>(&worker)
+        reinterpret_cast<LPARAM>(&search)
       );
       if (!worker) {
         worker = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
+        if (worker) {
+          BOOST_LOG(warning) << "3D World: WorkerW lookup is using the first WorkerW fallback; "
+                             << "its relationship to SHELLDLL_DefView was not found";
+        }
+      } else if (found_after_desktop_view) {
+        BOOST_LOG(info) << "3D World: WorkerW lookup found the window following SHELLDLL_DefView";
       }
       if (!worker) {
+        BOOST_LOG(error) << "3D World: WorkerW lookup failed: no desktop WorkerW window was found";
         throw std::runtime_error("Unable to find the desktop WorkerW window");
       }
+      BOOST_LOG(info) << "3D World: WorkerW lookup found desktop window "sv << static_cast<const void *>(worker);
       return worker;
     }
 
@@ -403,6 +450,7 @@ namespace world_background {
       com_apartment_t() {
         const auto result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (result == RPC_E_CHANGED_MODE) {
+          BOOST_LOG(info) << "3D World: Renderer thread already has a COM apartment with a different model";
           return;
         }
         check_hr(result, "CoInitializeEx");
@@ -489,11 +537,17 @@ namespace world_background {
     private:
       void run() {
         bool state_written = false;
+        bool failed = false;
         try {
           com_apartment_t com_apartment;
+          BOOST_LOG(info) << "3D World: Switching renderer thread to the interactive desktop";
           if (!platf::syncThreadDesktop()) {
             throw std::runtime_error("Unable to switch the renderer to the interactive desktop");
           }
+          DWORD session_id {};
+          const auto session_known = ProcessIdToSessionId(GetCurrentProcessId(), &session_id) != FALSE;
+          BOOST_LOG(info) << "3D World: Renderer thread desktop is ["sv << current_desktop_name()
+                         << "], Windows session "sv << (session_known ? std::to_string(session_id) : "unknown");
           create_window_and_device();
           load_world();
 
@@ -507,9 +561,12 @@ namespace world_background {
           apply_desktop_changes();
           renderer_running.store(true);
           render_loop();
+          BOOST_LOG(info) << "3D World: Render loop stopped";
         }
         catch (const std::exception &e) {
           BOOST_LOG(error) << "3D World: "sv << e.what();
+          failed = true;
+          set_renderer_failure(e.what());
         }
 
         renderer_running.store(false);
@@ -518,14 +575,21 @@ namespace world_background {
         if (state_written) {
           if (!restore_desktop_state(desktop_state)) {
             BOOST_LOG(error) << "3D World: Desktop restoration failed; recovery state retained";
+            if (!failed) {
+              set_renderer_failure("Desktop restoration failed; recovery state retained");
+            }
           } else {
             remove_recovery_state();
           }
+        }
+        if (!failed && renderer_state.load() != renderer_state_e::failed) {
+          renderer_state.store(renderer_state_e::stopped);
         }
       }
 
       void load_world() {
         const auto &world_name = config::world_background.selected_world;
+        BOOST_LOG(info) << "3D World: Selected world ["sv << world_name << "] in ["sv << worlds_directory() << ']';
         const std::filesystem::path file_name {world_name};
         if (world_name.empty() || file_name.filename() != file_name || file_name == "." || file_name == "..") {
           throw std::runtime_error("The selected world filename is invalid");
@@ -537,18 +601,14 @@ namespace world_background {
           file_path = worlds_directory() / file_name;
         } else {
           world_folder /= file_name;
-          for (const auto &entry : std::filesystem::directory_iterator(world_folder)) {
-            if (entry.is_regular_file() &&
-                (boost::iequals(entry.path().extension().string(), ".glb") ||
-                 boost::iequals(entry.path().extension().string(), ".gltf"))) {
-              file_path = entry.path();
-              break;
-            }
-          }
-          if (file_path.empty()) {
+          const auto model_file = find_model_file(world_folder);
+          if (!model_file) {
             throw std::runtime_error("The selected world directory contains no GLB or GLTF model");
           }
+          file_path = *model_file;
         }
+        world_folder = file_path.parent_path();
+        BOOST_LOG(info) << "3D World: Loading world file ["sv << file_path << ']';
         std::ifstream input(file_path, std::ios::binary);
         if (!input) {
           throw std::runtime_error("Unable to open the selected world");
@@ -562,6 +622,8 @@ namespace world_background {
         options.type = boost::iequals(file_path.extension().string(), ".glb") ? cgltf_file_type_glb : cgltf_file_type_gltf;
         cgltf_data *data = nullptr;
         auto result = cgltf_parse(&options, contents.data(), contents.size(), &data);
+        BOOST_LOG(info) << "3D World: GLB/GLTF parse result for ["sv << file_path << "] is "sv
+                        << static_cast<int>(result);
         if (result != cgltf_result_success || !data) {
           throw std::runtime_error("cgltf could not parse the selected GLB world");
         }
@@ -600,7 +662,10 @@ namespace world_background {
           }
         }
         result = cgltf_load_buffers(&options, data, file_path.string().c_str());
-        if (result != cgltf_result_success || cgltf_validate(data) != cgltf_result_success) {
+        const auto validation_result = result == cgltf_result_success ? cgltf_validate(data) : result;
+        BOOST_LOG(info) << "3D World: Buffer load result="sv << static_cast<int>(result)
+                        << ", validation result="sv << static_cast<int>(validation_result);
+        if (result != cgltf_result_success || validation_result != cgltf_result_success) {
           throw std::runtime_error("The selected GLB world has invalid or incomplete data");
         }
 
@@ -614,6 +679,7 @@ namespace world_background {
         if (draws.empty()) {
           throw std::runtime_error("The selected GLB world contains no triangle meshes");
         }
+        BOOST_LOG(info) << "3D World: Loaded world ["sv << file_path << "] with "sv << draws.size() << " draw(s)";
       }
 
       void load_node(cgltf_data *data, cgltf_node *node, std::size_t depth, const std::filesystem::path &world_folder) {
@@ -626,6 +692,7 @@ namespace world_background {
           for (cgltf_size primitive_index = 0; primitive_index < node->mesh->primitives_count; ++primitive_index) {
             const auto &primitive = node->mesh->primitives[primitive_index];
             if (primitive.type != cgltf_primitive_type_triangles) {
+              BOOST_LOG(warning) << "3D World: Skipping a non-triangle mesh primitive";
               continue;
             }
             load_primitive(data, primitive, transform, world_folder);
@@ -651,6 +718,7 @@ namespace world_background {
           }
         }
         if (!positions || positions->type != cgltf_type_vec3 || positions->count > UINT_MAX / sizeof(vertex_t)) {
+          BOOST_LOG(warning) << "3D World: Skipping a mesh primitive with missing, invalid, or oversized positions";
           return;
         }
 
@@ -696,6 +764,7 @@ namespace world_background {
         std::vector<std::uint32_t> indices;
         const auto index_count = primitive.indices ? primitive.indices->count : positions->count;
         if (index_count > UINT_MAX / sizeof(std::uint32_t)) {
+          BOOST_LOG(warning) << "3D World: Skipping an oversized mesh primitive";
           return;
         }
         indices.resize(index_count);
@@ -707,6 +776,7 @@ namespace world_background {
           indices[index] = static_cast<std::uint32_t>(source_index);
         }
         if (indices.empty() || indices.size() % 3 != 0) {
+          BOOST_LOG(warning) << "3D World: Skipping a mesh primitive with an invalid triangle index count";
           return;
         }
 
@@ -895,6 +965,7 @@ namespace world_background {
       }
 
       void create_window_and_device() {
+        BOOST_LOG(info) << "3D World: Creating renderer window on desktop ["sv << current_desktop_name() << ']';
         static std::once_flag class_registered;
         std::call_once(class_registered, []() {
           WNDCLASSEXW window_class {};
@@ -930,6 +1001,9 @@ namespace world_background {
         if (!window) {
           throw std::runtime_error("Unable to create the world renderer window");
         }
+        BOOST_LOG(info) << "3D World: Renderer window created "sv << static_cast<const void *>(window)
+                        << " at "sv << GetSystemMetrics(SM_XVIRTUALSCREEN) << ','
+                        << GetSystemMetrics(SM_YVIRTUALSCREEN) << " size "sv << width << 'x' << height;
 
         DXGI_SWAP_CHAIN_DESC swap_desc {};
         swap_desc.BufferCount = 2;
@@ -957,7 +1031,11 @@ namespace world_background {
           &feature_level,
           &context
         );
+        auto driver_type = D3D_DRIVER_TYPE_HARDWARE;
         if (FAILED(result)) {
+          BOOST_LOG(warning) << "3D World: Hardware D3D11 device creation failed with HRESULT "
+                             << static_cast<unsigned long>(result) << "; trying WARP";
+          driver_type = D3D_DRIVER_TYPE_WARP;
           result = D3D11CreateDeviceAndSwapChain(
             nullptr,
             D3D_DRIVER_TYPE_WARP,
@@ -974,6 +1052,10 @@ namespace world_background {
           );
         }
         check_hr(result, "D3D11CreateDeviceAndSwapChain");
+        BOOST_LOG(info) << "3D World: D3D11 device created using "
+                        << (driver_type == D3D_DRIVER_TYPE_HARDWARE ? "hardware" : "WARP")
+                        << " driver; feature level " << static_cast<unsigned int>(feature_level);
+        BOOST_LOG(info) << "3D World: D3D11 swap chain created";
 
         ID3D11Texture2D *back_buffer = nullptr;
         check_hr(swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer)), "GetBuffer");
@@ -1158,6 +1240,8 @@ namespace world_background {
             )) {
           throw std::runtime_error("Unable to position the world background window");
         }
+        BOOST_LOG(info) << "3D World: Renderer window attached to WorkerW "
+                        << static_cast<const void *>(worker_window);
       }
 
       void apply_desktop_changes() {
@@ -1313,7 +1397,7 @@ namespace world_background {
           auto *texture = draw.texture ? draw.texture : white_texture;
           context->PSSetShaderResources(0, 1, &texture);
           context->DrawIndexed(draw.index_count, 0, 0);
-          check_hr(swap_chain->Present(1, 0), "Present");
+          present_frame();
           return;
         }
         scene_constants_t constants;
@@ -1334,7 +1418,17 @@ namespace world_background {
           }
         }
 
+        present_frame();
+      }
+
+      void present_frame() {
         check_hr(swap_chain->Present(1, 0), "Present");
+        if (!first_frame_presented) {
+          first_frame_presented = true;
+          renderer_state.store(renderer_state_e::running);
+          BOOST_LOG(info) << "3D World: Renderer is running";
+          BOOST_LOG(info) << "3D World: First frame presented";
+        }
       }
 
       void destroy_window() {
@@ -1383,6 +1477,7 @@ namespace world_background {
       std::atomic<bool> stop_requested;
       std::thread worker;
       std::chrono::steady_clock::time_point previous_frame {std::chrono::steady_clock::now()};
+      bool first_frame_presented {};
       desktop_state_t desktop_state;
       HWND window {};
       ID3D11Device *device {};
@@ -1411,6 +1506,17 @@ namespace world_background {
     return platf::appdata() / "worlds";
   }
 
+  std::optional<std::filesystem::path> find_model_file(const std::filesystem::path &directory) {
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(directory)) {
+      if (entry.is_regular_file() &&
+          (boost::iequals(entry.path().extension().string(), ".glb") ||
+           boost::iequals(entry.path().extension().string(), ".gltf"))) {
+        return entry.path();
+      }
+    }
+    return std::nullopt;
+  }
+
   void recover() {
     try {
       const auto path = state_file_path();
@@ -1433,14 +1539,26 @@ namespace world_background {
 
   void start(int stream_fps) {
     if (!config::world_background.enabled || config::world_background.selected_world.empty()) {
+      renderer_state.store(renderer_state_e::disabled);
+      BOOST_LOG(info) << "3D World: Not starting renderer; enabled="
+                      << (config::world_background.enabled ? "true" : "false")
+                      << ", selected world=[" << config::world_background.selected_world << ']';
       return;
     }
 
     std::lock_guard lock(renderer_mutex);
     if (renderer) {
+      BOOST_LOG(info) << "3D World: Renderer start skipped because a renderer instance already exists";
       return;
     }
     try {
+      {
+        std::lock_guard error_lock(renderer_error_mutex);
+        renderer_error.clear();
+      }
+      renderer_state.store(renderer_state_e::starting);
+      BOOST_LOG(info) << "3D World: Starting renderer for selected world ["
+                      << config::world_background.selected_world << "] at " << stream_fps << " FPS";
       {
         std::lock_guard camera_lock(camera_mutex);
         camera = initial_camera();
@@ -1451,17 +1569,41 @@ namespace world_background {
       camera_mode.store(false);
     }
     catch (const std::exception &e) {
-      BOOST_LOG(warning) << "3D World: Skipping feature for this stream: "sv << e.what();
+      set_renderer_failure(e.what());
+      BOOST_LOG(error) << "3D World: Renderer startup failed: "sv << e.what();
     }
   }
 
   void stop() {
     std::lock_guard lock(renderer_mutex);
     if (!renderer) {
+      BOOST_LOG(info) << "3D World: Stop skipped because no renderer instance exists";
       return;
     }
+    BOOST_LOG(info) << "3D World: Stopping renderer";
     renderer->stop();
     renderer.reset();
+    if (renderer_state.load() != renderer_state_e::failed) {
+      renderer_state.store(renderer_state_e::stopped);
+    }
+  }
+
+  std::string status() {
+    switch (renderer_state.load()) {
+      case renderer_state_e::disabled:
+        return "disabled: enable the world background and select a world";
+      case renderer_state_e::starting:
+        return "starting";
+      case renderer_state_e::running:
+        return "running";
+      case renderer_state_e::failed: {
+        std::lock_guard lock(renderer_error_mutex);
+        return "failed: " + renderer_error;
+      }
+      case renderer_state_e::stopped:
+        return "stopped";
+    }
+    return "unknown";
   }
 
   bool camera_mode_enabled() {
