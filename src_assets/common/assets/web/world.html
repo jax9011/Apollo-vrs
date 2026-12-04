@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="auto">
+
+<head>
+  <%- header %>
+  <style>
+    .world-page {
+      padding: 1em;
+      border: 1px solid #dee2e6;
+      border-top: none;
+    }
+  </style>
+</head>
+
+<body id="app" v-cloak>
+  <Navbar></Navbar>
+  <div class="container">
+    <h1 class="my-4">3D World Background</h1>
+    <div class="world-page" v-if="loaded">
+      <div class="form-check mb-3">
+        <input class="form-check-input" type="checkbox" id="worldEnabled" v-model="settings.enabled">
+        <label class="form-check-label" for="worldEnabled">Enable 3D world during streaming</label>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="selectedWorld">World</label>
+        <select id="selectedWorld" class="form-select" v-model="settings.selected">
+          <option value="">Select a world</option>
+          <option v-for="world in worlds" :key="world" :value="world">{{ world }}</option>
+        </select>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="worldFile">Upload a GLB world</label>
+        <input class="form-control" type="file" id="worldFile" accept=".glb,model/gltf-binary" @change="upload">
+        <div class="form-text">Maximum file size: 128 MB.</div>
+      </div>
+
+      <div class="form-check mb-3">
+        <input class="form-check-input" type="checkbox" id="hideTaskbar" v-model="settings.hideTaskbar">
+        <label class="form-check-label" for="hideTaskbar">Hide the taskbar while streaming</label>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="cameraStart">Camera start position (X,Y,Z)</label>
+        <input class="form-control" id="cameraStart" v-model.trim="settings.cameraStart" placeholder="0,0,3">
+      </div>
+
+      <div class="row">
+        <div class="col-md-6 mb-3">
+          <label class="form-label" for="cameraSpeed">Camera speed</label>
+          <input class="form-control" type="number" id="cameraSpeed" min="0.1" max="100" step="0.1" v-model.number="settings.cameraSpeed">
+        </div>
+        <div class="col-md-6 mb-3">
+          <label class="form-label" for="cameraFov">Field of view (degrees)</label>
+          <input class="form-control" type="number" id="cameraFov" min="30" max="120" step="1" v-model.number="settings.fov">
+        </div>
+      </div>
+
+      <div class="alert alert-info" v-if="message">{{ message }}</div>
+      <div class="alert alert-danger" v-if="error">{{ error }}</div>
+      <div class="form-text mb-3">Toggle free camera mode during a stream with Ctrl+Alt+Shift+C. WASD/QE move, mouse drag looks around, Shift moves faster, and the wheel changes speed.</div>
+      <button class="btn btn-secondary me-2" @click="resetCamera" :disabled="busy">Reset camera</button>
+      <button class="btn btn-secondary me-2" @click="saveCamera" :disabled="busy">Save current camera as start position</button>
+      <button class="btn btn-primary" @click="save" :disabled="busy">Save settings</button>
+    </div>
+  </div>
+</body>
+
+<script type="module">
+  import { createApp } from 'vue'
+  import { initApp } from './init'
+  import Navbar from './Navbar.vue'
+
+  const enabled = (value) => value === true || ['true', 'yes', 'enable', 'enabled', 'on', '1'].includes(String(value).toLowerCase())
+
+  const app = createApp({
+    components: { Navbar },
+    data() {
+      return {
+        loaded: false,
+        busy: false,
+        worlds: [],
+        configValues: {},
+        settings: {
+          enabled: false,
+          selected: '',
+          hideTaskbar: true,
+          cameraStart: '0,0,3',
+          cameraSpeed: 3,
+          fov: 60,
+        },
+        message: '',
+        error: '',
+      }
+    },
+    async created() {
+      try {
+        const [configResponse, worldsResponse] = await Promise.all([
+          fetch('./api/config', { credentials: 'include' }),
+          fetch('./api/worlds', { credentials: 'include' }),
+        ])
+        if (!configResponse.ok || !worldsResponse.ok) throw new Error('Failed to load world settings')
+        const config = await configResponse.json()
+        const worldData = await worldsResponse.json()
+        if (!worldData.status) throw new Error(worldData.error || 'Failed to load worlds')
+        this.worlds = worldData.worlds
+        this.configValues = { ...config }
+        delete this.configValues.status
+        delete this.configValues.platform
+        delete this.configValues.version
+        delete this.configValues.vdisplayStatus
+        this.settings = {
+          enabled: enabled(config.world_background_enabled),
+          selected: config.world_background_selected === 'none' ? '' : (config.world_background_selected || worldData.selected || ''),
+          hideTaskbar: config.world_background_hide_taskbar === undefined ? true : enabled(config.world_background_hide_taskbar),
+          cameraStart: config.world_background_camera_start || '0,0,3',
+          cameraSpeed: Number(config.world_background_camera_speed || 3),
+          fov: Number(config.world_background_fov || 60),
+        }
+        this.loaded = true
+      } catch (error) {
+        this.error = error.message
+      }
+    },
+    methods: {
+      async upload(event) {
+        const file = event.target.files[0]
+        if (!file) return
+        if (!file.name.toLowerCase().endsWith('.glb')) {
+          this.error = 'Choose a .glb file'
+          event.target.value = ''
+          return
+        }
+        if (file.size > 128 * 1024 * 1024) {
+          this.error = 'The file exceeds the 128 MB upload limit'
+          event.target.value = ''
+          return
+        }
+        this.busy = true
+        this.error = ''
+        try {
+          const response = await fetch(`./api/worlds/upload?name=${encodeURIComponent(file.name)}`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file,
+          })
+          const result = await response.json()
+          if (!response.ok || !result.status) throw new Error(result.error || 'Upload failed')
+          if (!this.worlds.includes(result.name)) this.worlds.push(result.name)
+          this.settings.selected = result.name
+          this.message = `Uploaded ${result.name}`
+        } catch (error) {
+          this.error = error.message
+        } finally {
+          this.busy = false
+          event.target.value = ''
+        }
+      },
+      async save() {
+        this.busy = true
+        this.error = ''
+        this.message = ''
+        try {
+          const values = {
+            ...this.configValues,
+            world_background_enabled: this.settings.enabled ? 'enabled' : 'disabled',
+            world_background_selected: this.settings.selected || 'none',
+            world_background_hide_taskbar: this.settings.hideTaskbar ? 'enabled' : 'disabled',
+            world_background_camera_start: this.settings.cameraStart,
+            world_background_camera_speed: String(this.settings.cameraSpeed),
+            world_background_fov: String(this.settings.fov),
+          }
+          const response = await fetch('./api/config', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(values),
+          })
+          const result = await response.json()
+          if (!response.ok || !result.status) throw new Error(result.error || 'Failed to save settings')
+          this.configValues = values
+          this.message = 'Settings saved. Restart Apollo to apply configuration changes.'
+        } catch (error) {
+          this.error = error.message
+        } finally {
+          this.busy = false
+        }
+      },
+      async resetCamera() {
+        this.busy = true
+        this.error = ''
+        try {
+          const response = await fetch('./api/world/camera/reset', {
+            method: 'POST',
+            credentials: 'include',
+          })
+          const result = await response.json()
+          if (!response.ok || !result.status) throw new Error(result.error || 'Camera is not active')
+          this.message = 'Camera reset to its configured start position'
+        } catch (error) {
+          this.error = error.message
+        } finally {
+          this.busy = false
+        }
+      },
+      async saveCamera() {
+        this.busy = true
+        this.error = ''
+        try {
+          const response = await fetch('./api/world/camera', { credentials: 'include' })
+          const result = await response.json()
+          if (!response.ok || !result.status) throw new Error(result.error || 'Camera is not active')
+          this.settings.cameraStart = result.position.join(',')
+          await this.save()
+        } catch (error) {
+          this.error = error.message
+          this.busy = false
+        }
+      },
+    },
+  })
+
+  initApp(app)
+</script>
+</html>

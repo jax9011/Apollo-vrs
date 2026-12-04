@@ -19,6 +19,9 @@
           <li class="nav-item">
             <a class="nav-link" href="./apps"><i class="fas fa-fw fa-stream"></i> {{ $t('navbar.applications') }}</a>
           </li>
+          <li class="nav-item" v-if="platform === 'windows'">
+            <a class="nav-link" href="./world"><i class="fas fa-fw fa-cube"></i> 3D World</a>
+          </li>
           <li class="nav-item">
             <a class="nav-link" href="./config"><i class="fas fa-fw fa-cog"></i> {{ $t('navbar.configuration') }}</a>
           </li>
@@ -42,12 +45,25 @@ import ThemeToggle from './ThemeToggle.vue'
 
 export default {
   components: { ThemeToggle },
+  data() {
+    return { platform: "" }
+  },
   created() {
     console.log("Header mounted!")
   },
   mounted() {
     let el = document.querySelector("a[href='" + document.location.pathname + "']");
     if (el) el.classList.add("active")
+
+    fetch("./api/config", { credentials: 'include' })
+      .then((response) => response.json())
+      .then((config) => {
+        this.platform = config.platform
+        this.$nextTick(() => {
+          let active = document.querySelector("a[href='" + document.location.pathname + "']")
+          if (active) active.classList.add("active")
+        })
+      })
   }
 }
 </script>

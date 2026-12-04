@@ -15,6 +15,8 @@
 #include <thread>
 #include <numeric>
 #include <algorithm>
+#include <cstdint>
+#include <iterator>
 
 // lib includes
 #include <boost/algorithm/string.hpp>
@@ -42,6 +44,7 @@
 
 #ifdef _WIN32
   #include "platform/windows/utils.h"
+  #include "platform/windows/world_background.h"
 #endif
 
 using namespace std::literals;
@@ -387,6 +390,23 @@ namespace confighttp {
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
     response->write(content, headers);
   }
+
+#ifdef _WIN32
+  void getWorldPage(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request, true)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::string content = file_handler::read_file(WEB_DIR "world.html");
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "text/html; charset=utf-8");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(content, headers);
+  }
+#endif
 
   /**
    * @brief Get the password page.
@@ -1078,6 +1098,139 @@ namespace confighttp {
     }
   }
 
+#ifdef _WIN32
+  void getWorlds(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    try {
+      auto directory = world_background::worlds_directory();
+      fs::create_directories(directory);
+
+      nlohmann::json worlds = nlohmann::json::array();
+      for (const auto &entry : fs::directory_iterator(directory)) {
+        if (entry.is_regular_file() && boost::iequals(entry.path().extension().string(), ".glb")) {
+          worlds.push_back(entry.path().filename().string());
+        }
+      }
+
+      nlohmann::json output_tree {
+        {"status", true},
+        {"worlds", std::move(worlds)},
+        {"selected", config::world_background.selected_world}
+      };
+      send_response(response, output_tree);
+    }
+    catch (const fs::filesystem_error &e) {
+      BOOST_LOG(error) << "ListWorlds: "sv << e.what();
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+    }
+  }
+
+  void uploadWorld(resp_https_t response, req_https_t request) {
+    if (!validateContentType(response, request, "application/octet-stream") || !authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    auto query = request->parse_query_string();
+    auto name_entry = query.find("name");
+    if (name_entry == query.end() || name_entry->second.empty() || name_entry->second.size() > 128) {
+      bad_request(response, request, "A GLB filename is required");
+      return;
+    }
+
+    const fs::path file_name {name_entry->second};
+    if (file_name.filename() != file_name || file_name == "." || file_name == ".." ||
+        !boost::iequals(file_name.extension().string(), ".glb")) {
+      bad_request(response, request, "Only .glb filenames are allowed");
+      return;
+    }
+
+    std::string contents;
+    contents.assign(std::istreambuf_iterator<char> {request->content}, std::istreambuf_iterator<char> {});
+    if (contents.size() < 12 || contents.compare(0, 4, "glTF") != 0) {
+      bad_request(response, request, "The uploaded file is not a GLB 2.0 file");
+      return;
+    }
+
+    const auto read_u32 = [&contents](std::size_t offset) {
+      return static_cast<std::uint32_t>(static_cast<unsigned char>(contents[offset])) |
+             static_cast<std::uint32_t>(static_cast<unsigned char>(contents[offset + 1])) << 8 |
+             static_cast<std::uint32_t>(static_cast<unsigned char>(contents[offset + 2])) << 16 |
+             static_cast<std::uint32_t>(static_cast<unsigned char>(contents[offset + 3])) << 24;
+    };
+    if (read_u32(4) != 2 || read_u32(8) != contents.size()) {
+      bad_request(response, request, "The uploaded GLB has an invalid version or length");
+      return;
+    }
+
+    try {
+      auto directory = world_background::worlds_directory();
+      fs::create_directories(directory);
+      auto destination = directory / file_name;
+      auto temporary = directory / (file_name.string() + "." + uuid_util::uuid_t::generate().string() + ".tmp");
+      {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        if (!output) {
+          fs::remove(temporary);
+          bad_request(response, request, "Failed to write the uploaded GLB");
+          return;
+        }
+      }
+
+      if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const auto winerr = GetLastError();
+        fs::remove(temporary);
+        BOOST_LOG(error) << "UploadWorld: MoveFileExW failed with error " << winerr;
+        response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+        return;
+      }
+
+      nlohmann::json output_tree {
+        {"status", true},
+        {"name", file_name.string()}
+      };
+      send_response(response, output_tree);
+    }
+    catch (const fs::filesystem_error &e) {
+      BOOST_LOG(error) << "UploadWorld: "sv << e.what();
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+    }
+  }
+
+  void getWorldCamera(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const auto position = world_background::camera_position();
+    if (!position) {
+      send_response(response, {{"status", false}, {"error", "The world camera is not active"}});
+      return;
+    }
+    send_response(response, {{"status", true}, {"position", *position}});
+  }
+
+  void resetWorldCamera(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    print_req(request);
+
+    if (!world_background::reset_camera()) {
+      send_response(response, {{"status", false}, {"error", "The world camera is not active"}});
+      return;
+    }
+    send_response(response, {{"status", true}});
+  }
+#endif
+
   /**
    * @brief Upload a cover image.
    * @param response The HTTP response object.
@@ -1526,6 +1679,9 @@ namespace confighttp {
     server.resource["^/pin/?$"]["GET"] = getPinPage;
     server.resource["^/apps/?$"]["GET"] = getAppsPage;
     server.resource["^/config/?$"]["GET"] = getConfigPage;
+#ifdef _WIN32
+    server.resource["^/world/?$"]["GET"] = getWorldPage;
+#endif
     server.resource["^/password/?$"]["GET"] = getPasswordPage;
     server.resource["^/welcome/?$"]["GET"] = getWelcomePage;
     server.resource["^/login/?$"]["GET"] = getLoginPage;
@@ -1542,6 +1698,12 @@ namespace confighttp {
     server.resource["^/api/logs$"]["GET"] = getLogs;
     server.resource["^/api/config$"]["GET"] = getConfig;
     server.resource["^/api/config$"]["POST"] = saveConfig;
+#ifdef _WIN32
+    server.resource["^/api/worlds$"]["GET"] = getWorlds;
+    server.resource["^/api/worlds/upload$"]["POST"] = uploadWorld;
+    server.resource["^/api/world/camera$"]["GET"] = getWorldCamera;
+    server.resource["^/api/world/camera/reset$"]["POST"] = resetWorldCamera;
+#endif
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
     server.resource["^/api/restart$"]["POST"] = restart;
     server.resource["^/api/quit$"]["POST"] = quit;
@@ -1557,6 +1719,7 @@ namespace confighttp {
     server.resource["^/images/logo-apollo-45.png$"]["GET"] = getApolloLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
+    server.config.max_request_streambuf_size = 128 * 1024 * 1024;
     server.config.address = net::af_to_any_address_string(address_family);
     server.config.port = port_https;
 
