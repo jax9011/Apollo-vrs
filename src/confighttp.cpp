@@ -1719,7 +1719,9 @@ namespace confighttp {
     server.resource["^/images/logo-apollo-45.png$"]["GET"] = getApolloLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
+#ifdef _WIN32
     server.config.max_request_streambuf_size = 128 * 1024 * 1024;
+#endif
     server.config.address = net::af_to_any_address_string(address_family);
     server.config.port = port_https;
 
