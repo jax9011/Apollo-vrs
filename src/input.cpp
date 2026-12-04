@@ -25,6 +25,9 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "platform/common.h"
+#ifdef _WIN32
+  #include "platform/windows/world_background.h"
+#endif
 #include "thread_pool.h"
 #include "utility.h"
 
@@ -172,7 +175,8 @@ namespace input {
         mouse_left_button_timeout {},
         touch_port {{0, 0, 0, 0}, 0, 0, 1.0f},
         accumulated_vscroll_delta {},
-        accumulated_hscroll_delta {} {
+        accumulated_hscroll_delta {},
+        camera_hotkey_down {} {
     }
 
     // Keep track of alt+ctrl+shift key combo
@@ -193,6 +197,7 @@ namespace input {
 
     int32_t accumulated_vscroll_delta;
     int32_t accumulated_hscroll_delta;
+    bool camera_hotkey_down;
   };
 
   /**
@@ -442,6 +447,12 @@ namespace input {
   }
 
   void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      world_background::camera_mouse_motion(util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
+      return;
+    }
+#endif
     if (!config::input.mouse) {
       return;
     }
@@ -517,6 +528,11 @@ namespace input {
   }
 
   void passthrough(std::shared_ptr<input_t> &input, PNV_ABS_MOUSE_MOVE_PACKET packet) {
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      return;
+    }
+#endif
     if (!config::input.mouse) {
       return;
     }
@@ -556,12 +572,18 @@ namespace input {
   }
 
   void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet) {
+    auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
+    auto button = util::endian::big(packet->button);
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      world_background::camera_mouse_button(button, !release);
+      return;
+    }
+#endif
     if (!config::input.mouse) {
       return;
     }
 
-    auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
-    auto button = util::endian::big(packet->button);
     if (button > 0 && button < mouse_press.size()) {
       if (mouse_press[button] != release) {
         // button state is already what we want
@@ -727,6 +749,28 @@ namespace input {
     auto release = util::endian::little(packet->header.magic) == KEY_UP_EVENT_MAGIC;
     auto keyCode = packet->keyCode & 0x00FF;
 
+#ifdef _WIN32
+    if (keyCode == 0x43 && input->camera_hotkey_down) {
+      if (release) {
+        input->camera_hotkey_down = false;
+      }
+      return;
+    }
+
+    if (!release && keyCode == 0x43 && input->shortcutFlags == input_t::SHORTCUT &&
+        world_background::toggle_camera_mode()) {
+      input->camera_hotkey_down = true;
+      return;
+    }
+
+    if (world_background::camera_mode_enabled()) {
+      const auto mapped_key_code = map_keycode(keyCode);
+      world_background::camera_key_event(mapped_key_code, !release);
+      update_shortcutFlags(&input->shortcutFlags, mapped_key_code, release);
+      return;
+    }
+#endif
+
     // Set synthetic modifier flags if the keyboard packet is requesting modifier
     // keys that are not current pressed.
     uint8_t synthetic_modifiers = 0;
@@ -780,6 +824,12 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PNV_SCROLL_PACKET packet) {
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      world_background::camera_scroll(util::endian::big(packet->scrollAmt1));
+      return;
+    }
+#endif
     if (!config::input.mouse) {
       return;
     }
@@ -803,6 +853,11 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_HSCROLL_PACKET packet) {
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      return;
+    }
+#endif
     if (!config::input.mouse) {
       return;
     }
@@ -1521,6 +1576,24 @@ namespace input {
 
     // Print the final input packet
     input::print((void *) payload);
+
+#ifdef _WIN32
+    if (world_background::camera_mode_enabled()) {
+      switch (util::endian::little(payload->magic)) {
+        case MOUSE_MOVE_REL_MAGIC_GEN5:
+        case MOUSE_MOVE_ABS_MAGIC:
+        case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+        case SCROLL_MAGIC_GEN5:
+        case SS_HSCROLL_MAGIC:
+        case KEY_DOWN_EVENT_MAGIC:
+        case KEY_UP_EVENT_MAGIC:
+          break;
+        default:
+          return;
+      }
+    }
+#endif
 
     // Send the batched input to the OS
     switch (util::endian::little(payload->magic)) {

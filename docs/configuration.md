@@ -33,6 +33,18 @@ location by modifying the configuration file.
 Although it is recommended to use the configuration UI, it is possible manually configure Sunshine by
 editing the `conf` file in a text editor. Use the examples as reference.
 
+## 3D World Background (Windows)
+
+The Windows web UI includes a **3D World** page for uploading `.glb` files and configuring the
+world used during streaming. Uploaded worlds are stored in the `worlds` directory under the Apollo
+configuration directory. The feature is disabled by default; enable it in the UI and restart Apollo
+to apply the settings. During a stream, press `Ctrl+Alt+Shift+C` to toggle free camera mode.
+
+The equivalent configuration options are `world_background_enabled`,
+`world_background_selected`, `world_background_hide_taskbar`, `world_background_camera_start`,
+`world_background_camera_speed`, and `world_background_fov`. The camera start position is three
+comma-separated coordinates, for example `0,0,3`.
+
 ## General
 
 ### locale

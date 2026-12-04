@@ -28,6 +28,9 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef _WIN32
+  #include "platform/windows/world_background.h"
+#endif
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -2068,6 +2071,9 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
+#ifdef _WIN32
+        world_background::stop();
+#endif
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
           proc::proc.pause();
@@ -2120,6 +2126,9 @@ namespace stream {
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
         platf::streaming_will_start();
+#ifdef _WIN32
+        world_background::start(session.config.monitor.encodingFramerate);
+#endif
         proc::proc.resume();
       }
 
