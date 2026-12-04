@@ -1136,7 +1136,7 @@ namespace world_background {
         }
         if (config::world_background.opacity < 1.0) {
           const auto ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-          SetWindowLongPtrW(window, GWL_EXSTYLE, ex_style | WS_EX_LAYERED | WS_EX_NOACTIVATE);
+          SetWindowLongPtrW(window, GWL_EXSTYLE, ex_style | WS_EX_LAYERED | WS_EX_COMPOSITED | WS_EX_NOACTIVATE);
           const auto alpha = static_cast<BYTE>(std::clamp(config::world_background.opacity, 0.0, 1.0) * 255.0);
           if (!SetLayeredWindowAttributes(window, 0, alpha, LWA_ALPHA)) {
             throw std::runtime_error("Unable to enable desktop background opacity");

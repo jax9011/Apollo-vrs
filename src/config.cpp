@@ -1237,6 +1237,11 @@ namespace config {
     double_between_f(vars, "world_background_opacity", world_background.opacity, {0.0, 1.0});
     bool_f(vars, "world_background_phone_camera_enabled", world_background.phone_camera_enabled);
     string_f(vars, "world_background_source", world_background.background_source);
+    if (world_background.background_source != "world" &&
+        world_background.background_source != "phone" &&
+        world_background.background_source != "wallpaper") {
+      world_background.background_source = "world";
+    }
 #endif
 
     path_f(vars, "pkey", nvhttp.pkey);
