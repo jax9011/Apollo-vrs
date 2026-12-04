@@ -50,7 +50,7 @@ namespace world_background {
   namespace {
     constexpr auto state_file_name = "world_background.state";
     constexpr auto window_class_name = L"ApolloWorldBackgroundWindow";
-    constexpr auto max_scene_depth = 128;
+    constexpr std::size_t max_scene_depth = 128;
 
     struct camera_t {
       std::array<float, 3> position {0.0f, 0.0f, 3.0f};
