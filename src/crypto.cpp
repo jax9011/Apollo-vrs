@@ -386,7 +386,7 @@ namespace crypto {
     X509_get0_signature(&asn1, nullptr, x.get());
 
     return {reinterpret_cast<const char *>(ASN1_STRING_get0_data(asn1)),
-            static_cast<std::size_t>(ASN1_STRING_length(asn1))};
+            static_cast<std::size_t>(ASN1_STRING_get_length(asn1))};
   }
 
   std::string rand(std::size_t bytes) {
