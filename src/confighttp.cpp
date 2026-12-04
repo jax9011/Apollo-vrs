@@ -1231,7 +1231,7 @@ namespace confighttp {
       const auto read_u16 = [&contents](std::size_t offset) {
         if (offset + 2 > contents.size()) return std::uint16_t {};
         return static_cast<std::uint16_t>(static_cast<unsigned char>(contents[offset])) |
-               static_cast<std::uint16_t>(static_cast<unsigned char>(contents[offset + 1])) << 8;
+               static_cast<std::uint16_t>(static_cast<std::uint16_t>(static_cast<unsigned char>(contents[offset + 1])) << 8);
       };
       const auto read_u32 = [&contents](std::size_t offset) {
         if (offset + 4 > contents.size()) return std::uint32_t {};
